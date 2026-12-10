@@ -32,6 +32,18 @@ class RuntimeBootstrap : public QObject {
 public:
     explicit RuntimeBootstrap(QWidget *parent = nullptr);
 
+    /**
+     * 无界面模式(CLI 用)。
+     *
+     * <p>打开后:所有"是否安装/是否继续"的确认框自动按**是**处理,
+     * 纯提示类的弹窗改为写日志。这样在 Docker / CI / 纯 SSH 下也能把
+     * 依赖自动拉齐,不会卡死在一个没人能点的对话框上。</p>
+     *
+     * <p>注意:必须**在调用 ensureReady() 之前**设置。</p>
+     */
+    void setHeadless(bool headless) { m_headless = headless; }
+    bool isHeadless() const { return m_headless; }
+
     /// 阻塞式执行完整引导。返回 false 表示无法继续,调用方应直接退出。
     bool ensureReady();
 
@@ -40,6 +52,10 @@ public:
 
     /// 强制重新下载 jar-obfuscator 依赖(同上,取最新发行版里的那份)
     bool refreshJarObfuscator();
+
+    /// 确保 jar-obfuscator 就绪:已有就跳过,没有才下载。
+    /// (区别 refreshJarObfuscator:那个会先删掉重下)
+    bool ensureJarObfuscatorReady();
 
     /// 强制重新安装便携版 Java(供主窗口"重新安装 Java"菜单调用)
     bool installPortableJava();
@@ -92,6 +108,8 @@ signals:
     void logMessage(const QString &message);
 
 private:
+    bool m_headless = false;
+
     bool ensureJava();
     bool ensureNativeObfuscator();
     /// 确保 jar-obfuscator 就绪(缺失时从最新发行版下载)。

@@ -1,9 +1,30 @@
 #include <QApplication>
 #include <QTimer>
+#include "cli_runner.h"
 #include "mainwindow.h"
 #include "runtime_bootstrap.h"
 
 int main(int argc, char *argv[]) {
+    // ---- CLI 模式必须在构造 QApplication 之前分流 ----
+    //
+    // 两个原因:
+    //   1) 无桌面环境(Docker / CI / 纯 SSH)}下 QApplication 构造函数会直接
+    //      因 "could not connect to display" 退出;
+    //   2) CLI 不需要 GUI,用 QCoreApplication 更轻,也不会被 Qt 的平台插件拖住。
+    //
+    // 注意先把 QStringList 拼出来再判断 —— 构造 QCoreApplication 会消费 argc/argv。
+    QStringList rawArgs;
+    rawArgs.reserve(argc);
+    for (int i = 0; i < argc; ++i) {
+        rawArgs << QString::fromLocal8Bit(argv[i]);
+    }
+    if (CliRunner::isCliInvocation(rawArgs)) {
+        QCoreApplication cliApp(argc, argv);
+        QCoreApplication::setApplicationName("AntiHackerX");
+        QCoreApplication::setApplicationVersion("2.0.1");
+        return CliRunner::run(rawArgs);
+    }
+
     QApplication app(argc, argv);
     
     // 设置应用信息

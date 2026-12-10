@@ -31,6 +31,8 @@ set(MINIZIP_HEADERS
 set(SOURCES
     src/main.cpp
     src/mainwindow.cpp
+    src/cli_config.cpp
+    src/cli_runner.cpp
     src/obfuscator_controller.cpp
     src/downloader.cpp
     src/download_dialog.cpp

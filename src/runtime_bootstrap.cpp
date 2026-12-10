@@ -9,6 +9,7 @@
 #include <QCoreApplication>
 #include <QDialog>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
@@ -507,6 +508,12 @@ void RuntimeBootstrap::appendLog(const QString &message) {
 }
 
 void RuntimeBootstrap::warn(const QString &title, const QString &text) {
+    if (m_headless) {
+        // 无界面:没人能点掉一个模态框,写日志就好(同时写进日志文件),
+        // 否则在 Docker / CI 里会直接卡死。
+        appendLog(QString("[提示] %1:%2").arg(title, text));
+        return;
+    }
     QMessageBox::warning(m_parent, title, text);
 }
 
@@ -570,6 +577,16 @@ bool RuntimeBootstrap::ensureJava() {
         "· 体积:约 180~200 MB,下载耗时取决于网速")
         .arg(kJavaMajorVersion)
         .arg(QDir::toNativeSeparators(QDir(m_root).filePath(QStringLiteral("java"))));
+
+    // 同样:**不能**在无头模式下构造 QMessageBox(它需要 QApplication)。
+    if (m_headless) {
+        appendLog(QStringLiteral("[环境] 无界面模式:自动安装便携版 Java"));
+        if (!installPortableJava()) {
+            appendLog(QString("[环境] Java 便携版安装失败:%1").arg(m_error));
+            return false;
+        }
+        return refreshJavaDetection();
+    }
 
     QMessageBox box(m_parent);
     box.setIcon(QMessageBox::Question);
@@ -722,23 +739,29 @@ bool RuntimeBootstrap::ensureCppToolchain() {
         "  同一份代码可同时产出 Windows DLL 与 Linux SO")
         .arg(QDir::toNativeSeparators(zigRootForRoot(m_root)), sizeHint);
 
-    QMessageBox box(m_parent);
-    box.setIcon(QMessageBox::Question);
-    box.setWindowTitle(QStringLiteral("缺少 C++ 工具链"));
-    box.setText(question);
-    QPushButton *yesButton = box.addButton(QStringLiteral("是,现在安装"), QMessageBox::AcceptRole);
-    box.addButton(QStringLiteral("稍后再说"), QMessageBox::RejectRole);
-    box.setDefaultButton(yesButton);
-    box.exec();
+    // ⚠️ QMessageBox 的**构造**本身就需要 QApplication(它是个 QWidget),
+    // 无头模式下连创建都不能做 —— 整个确认框放进 else 分支。
+    if (m_headless) {
+        appendLog(QStringLiteral("[工具链] 无界面模式:自动安装便携版 C++ 工具链(zig)"));
+    } else {
+        QMessageBox box(m_parent);
+        box.setIcon(QMessageBox::Question);
+        box.setWindowTitle(QStringLiteral("缺少 C++ 工具链"));
+        box.setText(question);
+        QPushButton *yesButton = box.addButton(QStringLiteral("是,现在安装"), QMessageBox::AcceptRole);
+        box.addButton(QStringLiteral("稍后再说"), QMessageBox::RejectRole);
+        box.setDefaultButton(yesButton);
+        box.exec();
 
-    // C++ 工具链是"打包时才需要"的依赖,允许用户推迟;
-    // 不阻断启动,真正开始打包时会再次提示。
-    if (box.clickedButton() != yesButton) {
-        appendLog(QStringLiteral("[工具链] 用户选择稍后安装(打包功能暂不可用)"));
-        warn(QStringLiteral("C++ 工具链未安装"),
-             QStringLiteral("未安装 C++ 工具链,打包功能暂时不可用。\n\n"
-                            "可以在菜单「工具 → 重新安装 C++ 工具链」里随时补装。"));
-        return true;
+        // C++ 工具链是"打包时才需要"的依赖,允许用户推迟;
+        // 不阻断启动,真正开始打包时会再次提示。
+        if (box.clickedButton() != yesButton) {
+            appendLog(QStringLiteral("[工具链] 用户选择稍后安装(打包功能暂不可用)"));
+            warn(QStringLiteral("C++ 工具链未安装"),
+                 QStringLiteral("未安装 C++ 工具链,打包功能暂时不可用。\n\n"
+                                "可以在菜单「工具 → 重新安装 C++ 工具链」里随时补装。"));
+            return true;
+        }
     }
 
     appendLog(QStringLiteral("[工具链] 用户确认安装,开始下载…"));
@@ -769,37 +792,47 @@ bool RuntimeBootstrap::installPortableCppToolchain() {
     appendLog(QString("[工具链] 临时目录: %1").arg(staging));
 
     // 让用户选择下载镜像源
-    QMessageBox mirrorBox(m_parent);
-    mirrorBox.setIcon(QMessageBox::Question);
-    mirrorBox.setWindowTitle(QStringLiteral("选择下载源"));
-    mirrorBox.setText(QStringLiteral("请选择 zig 工具链下载源(约 50-90 MB):"));
-    
-    QList<QPushButton*> mirrorButtons;
-    for (size_t i = 0; i < sizeof(kZigMirrors) / sizeof(kZigMirrors[0]); ++i) {
-        QPushButton *btn = mirrorBox.addButton(
-            QString::fromUtf8(kZigMirrors[i].name),
-            QMessageBox::ActionRole);
-        mirrorButtons.append(btn);
-    }
-    QPushButton *cancelBtn = mirrorBox.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
-    mirrorBox.setDefaultButton(mirrorButtons[1]); // 默认选择最快的镜像
-    mirrorBox.setInformativeText(QStringLiteral("提示:已启用系统代理设置"));
-    mirrorBox.exec();
-    
+    // 无头模式:没人能选镜像,直接用默认(最快的)那个。
+    // 注意这里同样不能构造 QMessageBox。
     int selectedMirror = -1;
-    for (int i = 0; i < mirrorButtons.size(); ++i) {
-        if (mirrorBox.clickedButton() == mirrorButtons[i]) {
-            selectedMirror = i;
-            break;
+    if (m_headless) {
+        selectedMirror = 1;
+        appendLog(QString("[工具链] 无界面模式:使用默认下载源 %1")
+                          .arg(QString::fromUtf8(kZigMirrors[selectedMirror].name)));
+    }
+
+    if (!m_headless) {
+        QMessageBox mirrorBox(m_parent);
+        mirrorBox.setIcon(QMessageBox::Question);
+        mirrorBox.setWindowTitle(QStringLiteral("选择下载源"));
+        mirrorBox.setText(QStringLiteral("请选择 zig 工具链下载源(约 50-90 MB):"));
+
+        QList<QPushButton *> mirrorButtons;
+        for (size_t i = 0; i < sizeof(kZigMirrors) / sizeof(kZigMirrors[0]); ++i) {
+            QPushButton *btn = mirrorBox.addButton(
+                QString::fromUtf8(kZigMirrors[i].name), QMessageBox::ActionRole);
+            mirrorButtons.append(btn);
+        }
+        QPushButton *cancelBtn =
+                mirrorBox.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+        mirrorBox.setDefaultButton(mirrorButtons[1]); // 默认选最快的镜像
+        mirrorBox.setInformativeText(QStringLiteral("提示:已启用系统代理设置"));
+        mirrorBox.exec();
+
+        selectedMirror = -1;
+        for (int i = 0; i < mirrorButtons.size(); ++i) {
+            if (mirrorBox.clickedButton() == mirrorButtons.at(i)) {
+                selectedMirror = i;
+                break;
+            }
+        }
+        if (selectedMirror == -1 || mirrorBox.clickedButton() == cancelBtn) {
+            m_error = QStringLiteral("用户取消下载");
+            appendLog(QStringLiteral("[工具链] 用户取消下载"));
+            return false;
         }
     }
-    
-    if (selectedMirror == -1 || mirrorBox.clickedButton() == cancelBtn) {
-        m_error = QStringLiteral("用户取消下载");
-        appendLog(QStringLiteral("[工具链] 用户取消下载"));
-        return false;
-    }
-    
+
     const ZigMirror &mirror = kZigMirrors[selectedMirror];
     appendLog(QString("[工具链] 选择下载源: %1").arg(QString::fromUtf8(mirror.name)));
 
@@ -1156,6 +1189,11 @@ bool RuntimeBootstrap::refreshNativeObfuscator() {
     return ensureNativeObfuscator();
 }
 
+bool RuntimeBootstrap::ensureJarObfuscatorReady() {
+    ensureRoot();
+    return ensureJarObfuscator();
+}
+
 bool RuntimeBootstrap::refreshJarObfuscator() {
     ensureRoot();
     m_error.clear();
@@ -1234,6 +1272,73 @@ bool RuntimeBootstrap::runDownloadWithDialog(const QString &title,
                                              const QUrl &url,
                                              const QString &destFile,
                                              QString *errorOut) {
+    // ---- 无界面分支 ----
+    //
+    // 不能走下面的 DownloadDialog:那是 QWidget,而 CLI 用的是
+    // QCoreApplication —— 构造窗口会直接
+    //   QWidget: Cannot create a QWidget without QApplication
+    // 然后 abort(实测 exit=134)。
+    //
+    // 这里改用无 UI 的 Downloader,把进度按"节流后的百分比"写进日志,
+    // 既能自动拉依赖,又不会把 CI 日志刷爆。
+    if (m_headless) {
+        appendLog(QString("[下载] %1 → %2").arg(url.toString(), destFile));
+        Downloader downloader;
+        downloader.setMaxRetries(5);
+        downloader.setStallTimeoutMs(45000);
+
+        QEventLoop loop;
+        bool succeeded = false;
+        QString failure;
+        int lastPercent = -1;
+        QElapsedTimer started;
+        started.start();
+
+        connect(&downloader, &Downloader::progress, this,
+                [this, &lastPercent, &started](qint64 received, qint64 total,
+                                               double kbps, int) {
+                    // 每 5% 或每 2 秒打一行,避免刷屏又让人知道还活着
+                    const int percent = total > 0
+                            ? static_cast<int>(received * 100 / total)
+                            : -1;
+                    if (percent >= 0
+                        && (percent / 5 != lastPercent / 5
+                            || started.elapsed() > 2000)) {
+                        lastPercent = percent;
+                        started.restart();
+                        appendLog(QString("[下载] %1%  (%2 / %3, %4)")
+                                          .arg(percent)
+                                          .arg(DownloadUtil::humanBytes(received),
+                                               total > 0 ? DownloadUtil::humanBytes(total)
+                                                         : QStringLiteral("?"),
+                                               DownloadUtil::humanSpeed(kbps)));
+                    }
+                });
+        connect(&downloader, &Downloader::finished, &loop,
+                [&succeeded, &loop](const QString &) {
+                    succeeded = true;
+                    loop.quit();
+                });
+        connect(&downloader, &Downloader::failed, &loop,
+                [&failure, &loop](const QString &message) {
+                    failure = message;
+                    loop.quit();
+                });
+
+        downloader.start(url, destFile);
+        loop.exec();
+
+        if (succeeded) {
+            appendLog(QString("[下载] 完成 → %1").arg(destFile));
+            return true;
+        }
+        appendLog(QString("[下载] 失败: %1").arg(failure));
+        if (errorOut) {
+            *errorOut = failure.isEmpty() ? QStringLiteral("下载失败") : failure;
+        }
+        return false;
+    }
+
     DownloadDialog dialog(title, intro, m_parent);
     dialog.setStage(stage);
 
