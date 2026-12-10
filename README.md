@@ -228,6 +228,50 @@ cmake --build . --config Release
 > Paper/Bukkit 插件需额外指定 **服务端 API 类的路径**(`org.bukkit.*`),
 > 否则验证模块的插件入口编不过 —— 界面上会直接提醒。
 
+### 命令行 / 全自动模式(CI 友好)
+
+无桌面环境也能跑(Docker、CI、纯 SSH):
+
+```bash
+./AntiHackerX --cli <输入.jar> [--out <输出目录>]
+```
+
+第一次执行会**生成配置模板然后退出**(退出码 2),配置文件是
+`<输出目录>/<输入文件名>.config`(也认 `<输入.jar>` 旁边那份):
+
+```ini
+[protection]
+antiDebug=false          ; 反调试
+antiAgent=false          ; 反 Agent
+antiVirtualMachine=false ; 禁止在虚拟机中运行
+antiTamper=false         ; 反篡改(ECDSA 签名)
+
+[class-handling]
+mode=加密                ; 或 "加密与深度混淆"
+
+[main-class]
+main=                    ; 留空自动识别(MANIFEST / plugin.yml / fabric.mod.json)
+hideMainClass=false
+
+[obfuscation]
+className=true
+methodName=false
+junkCode=true
+...
+
+[classes]
+; 自动列出了可原生化的类(已排除第三方库),把要处理的改成 true
+client.ApiClient=false
+client.Launcher=true
+```
+
+改完重新执行同一条命令即可,日志实时输出到 stdout。
+
+**退出码**:`0` 成功 · `1` 参数错 · `2` 配置缺失(已生成模板) ·
+`3` 环境不完整(缺 Java / 依赖)· `4` 加壳失败
+
+> 依赖需预置在程序的 `libs/` 目录(CLI 不会自动下载)。
+
 ### 混淆选项(默认值标 ⭐)
 
 | 选项 | 说明 | 默认 |
