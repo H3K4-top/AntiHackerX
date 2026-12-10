@@ -71,6 +71,16 @@ public final class AhxPacker {
         String signKeyPath = "";
         // 必须明文的额外类(Fabric 的 mixin 类):内部名,逗号分隔
         String keepPlainArg = "";
+        // 整个包前缀必须明文(内部名形式,如 com/sun/jna/)。
+        // 用于 JNA 这类**自举型**第三方库:它们的静态初始化会反射/按名字
+        // 找自己的类,而这些类如果被加密进载荷,静态块可能先于载荷安装就跑,
+        // 报 UnsatisfiedLinkError(实测 JNA:Can't obtain class com.sun.jna.Pointer)。
+        String keepPlainPrefixArg = "";
+        // 明确要求"不重定向父类"。
+        // 对应界面的「隐藏主类」**未勾选**。此时主类保持自己的父类不变,
+        // MANIFEST 也仍然指向主类 —— 但它必须自己能把载荷装起来,否则运行期
+        // 一用反射就 NoClassDefFoundError。见下面的可行性校验。
+        boolean noRetarget = false;
         // 资源覆盖:entryPath=文件路径。用于改写 fabric.mod.json 这类元数据 ——
         // 在 Java 里手工拼 JSON 太危险,交给调用方(Qt 那边有真 JSON 解析器)。
         final List<String> resourceOverrides = new ArrayList<String>();
@@ -79,6 +89,10 @@ public final class AhxPacker {
                 signKeyPath = args[++i];
             } else if ("--keep-plain".equals(args[i]) && i + 1 < args.length) {
                 keepPlainArg = args[++i];
+            } else if ("--keep-plain-prefix".equals(args[i]) && i + 1 < args.length) {
+                keepPlainPrefixArg = args[++i];
+            } else if ("--no-retarget".equals(args[i])) {
+                noRetarget = true;
             } else if ("--set-resource".equals(args[i]) && i + 1 < args.length) {
                 resourceOverrides.add(args[++i]);
             } else {
@@ -243,6 +257,70 @@ public final class AhxPacker {
         final Map<String, byte[]> pinned = new LinkedHashMap<String, byte[]>();
         final String mainInternal = declaredMain.replace('.', '/');
 
+        // ---------- 2b. 「隐藏主类」可行性判定 ----------
+        //
+        // 隐藏主类的原理是把**真实主类的父类**换成桥类,让桥类的 <clinit>
+        // 在主类被 defineClass 时就装好载荷。代价是:主类**不再继承它原来的父类**。
+        // 只要原代码依赖这一点,产物就必然校验失败或行为错乱 —— 实测两种:
+        //   ① 父类不是 Object:构造器里的 super(...) 参数对不上、丢失父类能力
+        //      (Swing 程序 = 丢掉 JFrame,窗口类直接废掉)
+        //   ② 把 this 当成父类型用(包括隐式的 this.setXxx()):
+        //      VerifyError: Type 'X' is not assignable to 'javax/swing/JFrame'
+        //
+        // 这里能确定地判断 ①(读 class 文件的 super_class)。②往往伴随 ①,
+        // 所以按 ① 判定就够。判不出来就**老老实实降级**:
+        // 主类明文保留原名,MANIFEST 的 Main-Class 指向桥类,由桥类反射调真实 main。
+        // 这条路的保护度只差一点(主类名可见),但**绝不会**产出跑不起来的包。
+        // 对 GUI 程序来说这是唯一可行的选择。
+        String effectiveMain = declaredMain;
+        String effectiveBridge = bridgeClass;
+
+        if (noRetarget && !bridgeInternal.isEmpty()) {
+            // 用户明确不要「隐藏主类」—— 保留主类原有的继承关系(不改父类)。
+            //
+            // ⚠️ 但 **Main-Class 仍然必须指向桥类**:载荷只能由桥类的 <clinit>
+            // 安装,而 <clinit> 只在桥类被加载时执行。若 MANIFEST 指向真实主类,
+            // 它的 main() 会在载荷安装之前跑 —— 一反射就 NoClassDefFoundError。
+            //
+            // 所以这个开关的语义是:
+            //   开(隐藏主类)= 改父类(Main-Class 与父类都指向桥类,保护最强)
+            //   关           = 不改父类(Main-Class 指向桥类,主类继承关系不变)
+            System.out.println("父类重定向   : **已关闭**(-no-retarget)");
+            System.out.println("Main-Class   : 仍指向桥类 —— 载荷必须有人安装,"
+                    + "真实主类无法自己完成这件事");
+            effectiveMain = bridgeClass;
+            effectiveBridge = "";
+        }
+
+        if (!bridgeInternal.isEmpty() && allClasses.containsKey(mainInternal)
+                && !noRetarget) {
+            final byte[] mainBytes = allClasses.get(mainInternal);
+            final int cpCountM = u2(mainBytes, 8);
+            final int[] offM = new int[cpCountM];
+            final int[] tagM = new int[cpCountM];
+            final int afterCpM = scanConstantPool(mainBytes, offM, tagM);
+            final int superIdx = u2(mainBytes, afterCpM + 2);
+            String superName = "java/lang/Object";
+            if (superIdx != 0 && tagM[superIdx] == 7) {
+                final int nameIdx = u2(mainBytes, offM[superIdx] + 1);
+                superName = new String(mainBytes, offM[nameIdx] + 3,
+                                       u2(mainBytes, offM[nameIdx] + 1),
+                                       StandardCharsets.UTF_8);
+            }
+            if (!"java/lang/Object".equals(superName)) {
+                System.out.println("隐藏主类     : **已跳过** —— 主类继承自 "
+                        + superName + ",重定向父类会丢失父类能力并导致 VerifyError。");
+                System.out.println("               改用「桥类作为 Main-Class,反射拉起真实入口」;"
+                        + "保护度略低但产物可用。");
+                if (!resources.containsKey("plugin.yml")) {
+                    // 普通 JAR / Spring Boot:MANIFEST 由我们自己写,直接指向桥类。
+                    effectiveMain = bridgeClass;
+                    effectiveBridge = "";       // 不重定向任何类的父类
+                }
+                // Paper 这条路本来就不重定向(见上面的说明),无需改动。
+            }
+        }
+
         // 额外的必须明文集合:Fabric 的 mixin 类。
         //
         // 为什么非要明文:Mixin 框架是**自己从 JAR 里按名字读字节**的,
@@ -253,20 +331,64 @@ public final class AhxPacker {
         // 缺一个就是 NoClassDefFoundError(和 GrimAC 那次同一个原因)。
         // 注意这里**不重定向父类**:mixin 类不是入口,没有插桥这一说。
         int keptPlainCount = 0;
+        final java.util.List<String> keepMissing = new java.util.ArrayList<String>();
         for (String raw : keepPlainArg.split(",")) {
             final String keep = raw.trim().replace('.', '/');
             if (keep.isEmpty()) {
                 continue;
             }
             if (!allClasses.containsKey(keep)) {
-                System.err.println("警告: --keep-plain 指定的类不在 JAR 里: " + keep);
+                keepMissing.add(keep);
                 continue;
             }
             pinVerifierNeed(allClasses, keep, new java.util.HashSet<String>(), pinned);
             ++keptPlainCount;
         }
+        // **必须硬失败**,不能只警告。
+        // 这些名字来自打包器扫描 *.mixins.json —— 每一个都真的存在,钉不住就说明
+        // 名字算错了(实测踩过:带子包的条目漏了包名前缀,21 个只钉住 3 个)。
+        // 漏钉的后果不是"少一层保护",而是**产物必定崩**:那些类被改名+加密后,
+        // Mixin 在 preLaunch 阶段按名字从 JAR 读不到字节,整个游戏起不来 ——
+        // 而打包过程看起来一切正常。宁可在打包时失败。
+        if (!keepMissing.isEmpty()) {
+            System.err.println("错误: 以下 --keep-plain 指定的类在 JAR 里不存在,"
+                    + "产物会因 Mixin 找不到类而启动崩溃:");
+            for (String name : keepMissing) {
+                System.err.println("    " + name.replace('/', '.'));
+            }
+            System.exit(3);
+        }
         if (keptPlainCount > 0) {
             System.out.println("mixin 明文   : " + keptPlainCount + " 个类(+它们引用的类型)");
+        }
+
+        // 整个前缀必须明文:JNA 这类库在静态初始化里按名字找自己的类,
+        // 加密了就会在载荷安装之前报 UnsatisfiedLinkError。
+        // 这里**不钉引用闭包** —— 只是把它们从载荷里拿出来,省体积也省心。
+        int prefixPlain = 0;
+        if (!keepPlainPrefixArg.trim().isEmpty()) {
+            final java.util.List<String> prefixes = new java.util.ArrayList<String>();
+            for (String raw : keepPlainPrefixArg.split(",")) {
+                final String p = raw.trim().replace('.', '/');
+                if (!p.isEmpty()) {
+                    prefixes.add(p.endsWith("/") ? p : p + "/");
+                }
+            }
+            for (String name : allClasses.keySet()) {
+                for (String p : prefixes) {
+                    if (name.startsWith(p)) {
+                        if (!pinned.containsKey(name)) {
+                            pinned.put(name, allClasses.get(name));
+                            ++prefixPlain;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (prefixPlain > 0) {
+                System.out.println("前缀明文     : " + prefixPlain + " 个类("
+                        + keepPlainPrefixArg + ")");
+            }
         }
 
         // 资源覆盖:在算签名之前就得落好 —— 反篡改签名盖的是最终字节,
@@ -283,7 +405,9 @@ public final class AhxPacker {
             resources.put(entryPath, content);
             System.out.println("资源覆盖     : " + entryPath + " (" + content.length + " 字节)");
         }
-        if (!bridgeInternal.isEmpty()) {
+        // 降级后 effectiveBridge 为空 → 不钉主类、不重定向父类,
+        // 主类照常加密进载荷,由桥类反射拉起。
+        if (!effectiveBridge.isEmpty()) {
             pinVerifierNeed(allClasses, mainInternal, new java.util.HashSet<String>(), pinned);
             if (!pinned.containsKey(mainInternal)) {
                 System.err.println("错误: 在输入 JAR 里找不到主类 " + mainInternal);
@@ -304,8 +428,28 @@ public final class AhxPacker {
         final java.util.Set<String> plainNames = new java.util.HashSet<String>();
         for (Map.Entry<String, byte[]> e : pinned.entrySet()) {
             if (e.getKey().equals(mainInternal)) {
+                // 主类必须"可被继承":final / 枚举 / record 都改不了父类,
+                // 硬改出来的产物要到运行期才炸(实测过 final:Bootstrap 是 final
+                // 时 JVM 直接报 IncompatibleClassChangeError)。宁可在打包时失败。
+                final int cpCount0 = u2(e.getValue(), 8);
+                final int[] off0 = new int[cpCount0];
+                final int[] tag0 = new int[cpCount0];
+                final int mainAccess = u2(e.getValue(),
+                                          scanConstantPool(e.getValue(), off0, tag0));
+                if ((mainAccess & 0x0010) != 0) {            // ACC_FINAL
+                    System.err.println("错误: 主类 " + mainInternal
+                            + " 是 final,无法用「隐藏主类」模式(要把它的父类改成桥类)。"
+                            + " 请取消该选项,或换一个非 final 的入口类。");
+                    System.exit(4);
+                }
+                if ((mainAccess & (0x4000 | 0x1000)) != 0) {  // ACC_ENUM / ACC_RECORD
+                    System.err.println("错误: 主类 " + mainInternal
+                            + " 是枚举/record,无法重定向父类。请取消「隐藏主类」。");
+                    System.exit(4);
+                }
                 injected.put(e.getKey() + ".class",
-                             retargetSuperclass(e.getValue(), bridgeInternal));
+                             retargetSuperclass(e.getValue(),
+                                                effectiveBridge.replace('.', '/')));
                 ++retargeted;
             } else {
                 injected.put(e.getKey() + ".class", e.getValue());
@@ -354,7 +498,7 @@ public final class AhxPacker {
         try {
             final Manifest manifest = new Manifest();
             manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
-            manifest.getMainAttributes().put(Attributes.Name.MAIN_CLASS, declaredMain);
+            manifest.getMainAttributes().put(Attributes.Name.MAIN_CLASS, effectiveMain);
             out.putNextEntry(new ZipEntry("META-INF/MANIFEST.MF"));
             manifest.write(out);
             out.closeEntry();

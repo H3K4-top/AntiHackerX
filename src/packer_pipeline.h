@@ -106,12 +106,25 @@ public:
         bool enableHideMethod = true;         // IDEA 反编译时隐藏方法
         bool enableHideField = true;          // IDEA 反编译时隐藏字段
         bool enableAiNotice = false;          // AI 提示词注入(默认关:只是抬高成本)
-        /** 目标是 Fabric MOD。
-         *
-         *  <p>影响三件事:入口模板换成 {@code PreLaunchEntrypoint}、
-         *  {@code fabric.mod.json} 的 entrypoints 被改写成一个 {@code preLaunch}、
-         *  以及 mixin 类必须明文且冻结改名。</p> */
+        /** 目标程序形态相关:Fabric MOD 需要改写 fabric.mod.json。 */
         bool fabricMod = false;
+
+        /**
+         * 隐藏主类:让 MANIFEST 的 Main-Class 指向桥类,真实主类名不对外暴露。
+         *
+         * <p>关掉时(默认),Main-Class 保持为用户主类,由**它自己的 main()** 启动 ——
+         * 这时载荷靠什么装?靠验证模块给主类插的桥,或者(普通 JAR)主类仍走
+         * 原来的 main。保留这个开关的意义:</p>
+         *
+         * <ul>
+         *   <li>开:真实主类被加密且名字不出现在 MANIFEST 里(保护更强);</li>
+         *   <li>关:主类名可见,但**不会**因父类重定向而改变继承关系 ——
+         *       Swing / GUI / 有真实父类的程序建议关掉。</li>
+         * </ul>
+         *
+         * <p>注意:无论开关如何,有真实父类的主类都会自动降级(见 AhxPacker)。</p>
+         */
+        bool hideMainClass = true;
     };
 
     explicit PackerPipeline(QObject *parent = nullptr);
@@ -245,6 +258,9 @@ private:
     static QStringList resolveHideClassNames(const QStringList &requested,
                                              const QHash<QString, QString> &mapping);
     /** 解析 jar-obfuscator 的 mapping.txt:`原始名 -> 混淆后名`(均为点分隔) */
+    /** 生成 Fabric 入口接口的编译期存根(仅供 javac 用,不进产物) */
+    bool prepareFabricStubs(const Config &config, const QString &moduleDir,
+                            QString &classesDir, QString &errorMessage);
     static QHash<QString, QString> parseMappingFile(const QString &path);
     /** 把 extraClassPath 里的条目展开成实际存在的 .jar(目录递归展开) */
     static QStringList expandJars(const QStringList &entries);

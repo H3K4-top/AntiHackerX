@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSet>
 #include <QTextStream>
 #include <QThread>
 
@@ -550,12 +551,24 @@ void PackerPipeline::run(const Config &config) {
     if (!nativeCandidates.isEmpty()) {
         const QHash<QString, quint16> accessFlags =
                 readClassAccessFlags(userJar, nativeCandidates);
+        // mixin 类同样不能转原生:Mixin 要解析它们的注解,并把 handler 方法的
+        // **字节码**搬进目标类;方法体被搬进原生库后 handler 只剩 native stub,
+        // Mixin 要么搬不过去、要么搬出一堆 native 方法 —— 注入静默失效或直接崩。
+        // 这些类本来就是「明文 + 冻结改名」的(见 stepPrepareFabricMod),不该出现
+        // 在原生化名单里。用户勾到了就在这里剔除,并明确告诉他。
+        QSet<QString> mixinInternal;
+        for (const QString &name : m_fabricKeepPlain) {
+            mixinInternal.insert(QString(name).replace(QLatin1Char('.'), QLatin1Char('/')));
+        }
         QStringList keep;
         QStringList skipped;
+        QStringList mixinSkipped;
         for (const QString &name : nativeCandidates) {
             const quint16 flags = accessFlags.value(name, 0);
             if (flags & (kAccInterface | kAccAnnotation | kAccEnum | kAccModule)) {
                 skipped << name;
+            } else if (mixinInternal.contains(name)) {
+                mixinSkipped << name;
             } else {
                 keep << name;
             }
@@ -565,6 +578,13 @@ void PackerPipeline::run(const Config &config) {
                              .arg(skipped.size()));
             emit log(QStringLiteral("  例如: %1")
                              .arg(skipped.mid(0, 5).join(QStringLiteral(", "))));
+        }
+        if (!mixinSkipped.isEmpty()) {
+            emit log(QStringLiteral("剔除 %1 个 mixin 类(必须保持可读字节码,"
+                                    "否则 Mixin 注入会失效)")
+                             .arg(mixinSkipped.size()));
+            emit log(QStringLiteral("  例如: %1")
+                             .arg(mixinSkipped.mid(0, 5).join(QStringLiteral(", "))));
         }
         nativeCandidates = keep;
         emit log(QStringLiteral("实际送进 NOBF: %1 个类")
@@ -812,13 +832,22 @@ void PackerPipeline::run(const Config &config) {
     }
 
     if (!stepFinalPack(config, userNativeJar, injectDir, keyHex,
-                         // Fabric:真实入口完全藏进载荷,所以:
-                         //   mainClass 传桥类(避免 MANIFEST 里泄露真实入口名),
-                         //   bridgeClass 传空(不重定向任何类的父类 ——
-                         //   Fabric 没有 JavaPlugin 那种单实例硬检查,
-                         //   入口是我们自己反射调用的)。
+                         // 第 5 参 = **用户主类**(AhxPacker 会拿它去输入 JAR 里
+                         // 找类并钉成明文)。这里绝不能传桥类 —— 桥类是打包器注入
+                         // 的,不在输入 JAR 里,传进去会直接报
+                         //   "在输入 JAR 里找不到主类" (实测踩到)。
                          config.fabricMod ? fabricBridge : targetClass,
-                         config.fabricMod ? QString() : entryClass,
+                         // 第 6 参 = 要重定向父类的桥类;空 = 不重定向。
+                         //   Fabric → 空
+                         //   Paper  → 必须重定向(JavaPlugin 单实例硬检查)
+                         //   普通 JAR 未勾选「隐藏主类」→ 空(保留原有继承关系)
+                         //   普通 JAR 勾选「隐藏主类」→ 桥类
+                         config.fabricMod ? QString()
+                                          : (config.hideMainClass
+                                                     || config.verifyOptions.kind
+                                                                == VerifyModule::Kind::BukkitPlugin
+                                             ? entryClass
+                                             : QString()),
                          signKeyPath, error)) {
         return;
     }
@@ -891,7 +920,25 @@ bool PackerPipeline::stepPrepareFabricMod(const Config &config,
                 if (name.isEmpty()) {
                     continue;
                 }
-                const QString full = name.contains(QLatin1Char('.')) ? name : prefix + name;
+                // ⚠️ mixins.json 的条目**一律相对 package**:子包用点号写。例如
+                // package=nl.enjarai.doabarrelroll.mixin 时,
+                // "roll.EntityTrackerEntryMixin" 指的是
+                // nl.enjarai.doabarrelroll.mixin.roll.EntityTrackerEntryMixin。
+                //
+                // 这里曾经写成"含点号 ⇒ 已经是全名",于是**所有带子包的条目全被
+                // 漏掉**(实测 do_a_barrel_roll:21 个只认出 3 个)。漏掉的那些类
+                // 既没被钉成明文、也没进冻结改名名单 → 被改名+加密进 p.dat;
+                // 而该 mod 恰好声明了 preLaunch 入口,Fabric 在预启动阶段就要加载
+                // 桥类、Mixin 随即 PREPARE 全部 config 并按名字从 JAR 读字节
+                // (不走 Class.forName)→ 那一刻载荷还没装(<clinit> 在类加载之后)
+                // → ClassNotFoundException,整个游戏起不来。
+                //
+                // 只有作者写了全名这种非规范写法才需要原样使用,所以用"是否已经
+                // 以包名开头"判断,而不是"有没有点号"。
+                const QString full =
+                        (!prefix.isEmpty() && !name.startsWith(prefix))
+                        ? prefix + name
+                        : name;
                 m_fabricKeepPlain << full;
                 m_fabricFrozen << full;
             }
@@ -899,6 +946,30 @@ bool PackerPipeline::stepPrepareFabricMod(const Config &config,
     }
     m_fabricKeepPlain.removeDuplicates();
     m_fabricFrozen.removeDuplicates();
+
+    // ---- 1b. 守卫:扫出来的 mixin 类必须在 JAR 里真的存在 ----
+    //
+    // 这条守卫本可以省掉一整轮排查:名字算错时(见上面那段注释)打包会**正常
+    // 完成**,产物却在启动时崩 —— 因为漏钉的类被改名+加密,Mixin 在 preLaunch
+    // 阶段按名字读不到字节。这里当场核对,写错名字立刻失败并列出全部可疑项。
+    {
+        QStringList absent;
+        for (const QString &name : m_fabricKeepPlain) {
+            const QString rel = QString(name).replace(QLatin1Char('.'), QLatin1Char('/'));
+            if (!QFileInfo::exists(QDir(metaDir).filePath(rel + QStringLiteral(".class")))) {
+                absent << name;
+            }
+        }
+        if (!absent.isEmpty()) {
+            errorMessage = QStringLiteral(
+                    "mixins.json 里有 %1 个 mixin 类在 JAR 中找不到,打包会产出"
+                    "启动即崩的产物,已中止:\n  %2\n"
+                    "(常见原因:读 mixins.json 时把相对名当成了全名)")
+                                   .arg(absent.size())
+                                   .arg(absent.join(QStringLiteral("\n  ")));
+            return false;
+        }
+    }
 
     // ---- 2. fabric.mod.json:抹掉 entrypoints,只留指向桥类的 preLaunch ----
     const QString modJsonPath = QDir(metaDir).filePath(QStringLiteral("fabric.mod.json"));
@@ -976,10 +1047,17 @@ bool PackerPipeline::stepObfuscateUser(const Config &config, const QString &work
         }
     }
     // 第三方库用正则整体拉黑(否则会破坏反射/序列化等).
+    //
+    // com/sun/jna 是实测踩到的:JNA 的 Native 静态初始化会反射查找
+    // com.sun.jna.Pointer / Native 等类。若这些类被加密进载荷,而 JNA 的
+    // 静态块在载荷安装之前就跑(它注册在 bootstrap 加载器路径上),就会报
+    //   UnsatisfiedLinkError: Can't obtain class com.sun.jna.Pointer
+    // 对这类"自举型"库,连改名都得避免 —— 它们靠字符串/反射找自己。
     const QStringList blackRegex = {
         QStringLiteral("java/.*"),  QStringLiteral("javax/.*"),
         QStringLiteral("org/bukkit/.*"), QStringLiteral("io/papermc/.*"),
         QStringLiteral("org/apache/.*"), QStringLiteral("com/google/.*"),
+        QStringLiteral("com/sun/jna/.*"),
         QStringLiteral("kotlin/.*"), QStringLiteral(".*/shaded/.*"),
     };
 
@@ -1140,6 +1218,100 @@ bool PackerPipeline::stepPrepareModule(const Config &config,
     return true;
 }
 
+/**
+ * 生成 Fabric 入口接口的**编译期存根**,只用于编译桥类,**绝不进产物**。
+ *
+ * 桥类要实现 PreLaunchEntrypoint / ModInitializer / ClientModInitializer /
+ * DedicatedServerModInitializer 四个接口,而它们来自 fabric-loader 与 fabric-api
+ * —— **都不在 mod 自己的 JAR 里**(运行时由别的 mod 提供)。只给 mod JAR 的话
+ * javac 直接报「程序包 net.fabricmc.api 不存在」,实测踩到。
+ *
+ * 为什么存根够用:编译只需要「名字 + 方法签名」对得上。桥类的字节码里只**记录**
+ * 接口的名字,不拷贝任何实现;运行期 Fabric 拿它自己的真实接口做 instanceof,
+ * 名字一致就成立。这四个接口都是**单方法空接口**(已用 fabric-loader 0.19.5
+ * javap 核对),所以十几行就够 —— 用户不必再为 Fabric 单独准备「平台 API」依赖。
+ *
+ * ⚠️ Paper 那条路不能用同样办法:JavaPlugin 的方法多、且涉及泛型与继承,
+ * 存根维护成本高,依旧要求用户给真实的 paper-api。
+ *
+ * ⚠️ 调用者必须在**收集模块源文件之后**再调本函数:存根源码写在 moduleDir 里,
+ * 若先写就会被 collectBySuffix 当成模块源码编进 `_classes` → 产物里出现
+ * net/fabricmc/api/ModInitializer,那会让 Fabric 直接崩。
+ */
+bool PackerPipeline::prepareFabricStubs(const Config &config,
+                                        const QString &moduleDir,
+                                        QString &classesDir,
+                                        QString &errorMessage) {
+    const QString srcDir = QDir(moduleDir).filePath(QStringLiteral("fabric-stubs-src"));
+    classesDir = QDir(moduleDir).filePath(QStringLiteral("fabric-stubs"));
+
+    struct Stub {
+        const char *rel;
+        const char *code;
+    };
+    static const Stub kStubs[] = {
+        {"net/fabricmc/api/ModInitializer.java",
+         "package net.fabricmc.api;\n"
+         "// AntiHackerX 打包期存根 —— 仅供编译桥类,不进产物。\n"
+         "public interface ModInitializer {\n"
+         "    void onInitialize();\n"
+         "}\n"},
+        {"net/fabricmc/api/ClientModInitializer.java",
+         "package net.fabricmc.api;\n"
+         "// AntiHackerX 打包期存根 —— 仅供编译桥类,不进产物。\n"
+         "public interface ClientModInitializer {\n"
+         "    void onInitializeClient();\n"
+         "}\n"},
+        {"net/fabricmc/api/DedicatedServerModInitializer.java",
+         "package net.fabricmc.api;\n"
+         "// AntiHackerX 打包期存根 —— 仅供编译桥类,不进产物。\n"
+         "public interface DedicatedServerModInitializer {\n"
+         "    void onInitializeServer();\n"
+         "}\n"},
+        {"net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint.java",
+         "package net.fabricmc.loader.api.entrypoint;\n"
+         "// AntiHackerX 打包期存根 —— 仅供编译桥类,不进产物。\n"
+         "public interface PreLaunchEntrypoint {\n"
+         "    void onPreLaunch();\n"
+         "}\n"},
+    };
+
+    Archive::removeDirectoryRecursively(srcDir);
+    Archive::removeDirectoryRecursively(classesDir);
+    if (!QDir().mkpath(srcDir) || !QDir().mkpath(classesDir)) {
+        errorMessage = QStringLiteral("无法创建 Fabric 存根目录:%1").arg(srcDir);
+        return false;
+    }
+
+    QStringList sources;
+    for (const Stub &stub : kStubs) {
+        const QString path = QDir(srcDir).filePath(QString::fromLatin1(stub.rel));
+        // writeFile **不会**建父目录,而存根路径是嵌套的
+        // (net/fabricmc/api/...):不建就直接报"无法写入"。踩过一次。
+        if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
+            errorMessage = QStringLiteral("无法创建 Fabric 存根子目录:%1")
+                                   .arg(QFileInfo(path).absolutePath());
+            return false;
+        }
+        if (!writeFile(path, QString::fromLatin1(stub.code), errorMessage)) {
+            return false;
+        }
+        sources << path;
+    }
+
+    QStringList args;
+    args << QStringLiteral("--release") << QStringLiteral("8")
+         << QStringLiteral("-proc:none")
+         << QStringLiteral("-encoding") << QStringLiteral("UTF-8")
+         << QStringLiteral("-d") << classesDir
+         << sources;
+    if (!runTool(config.javacExe, args, srcDir, errorMessage)) {
+        errorMessage = QStringLiteral("编译 Fabric 入口存根失败:%1").arg(errorMessage);
+        return false;
+    }
+    return true;
+}
+
 bool PackerPipeline::stepCompileModule(const Config &config,
                                        const QString &moduleDir,
                                        const QString &targetClass,
@@ -1176,6 +1348,20 @@ bool PackerPipeline::stepCompileModule(const Config &config,
     QStringList cp;
     cp << QFileInfo(config.inputJar).absoluteFilePath();
     cp << expandJars(config.extraClassPath);
+    // Fabric 的四个入口接口也不在 mod JAR 里(fabric-loader / fabric-api 提供),
+    // 所以这里补一份**编译期存根**。放在最后:用户若给了真实的 fabric-api,
+    // 优先用真货。
+    //
+    // ⚠️ 存根必须在上面 collectBySuffix **之后**生成 —— 否则会被当模块源码编进
+    // `_classes`,产物里就会出现 net/fabricmc/api/ModInitializer,直接崩。
+    QString fabricStubClasses;
+    if (config.fabricMod
+        && !prepareFabricStubs(config, moduleDir, fabricStubClasses, errorMessage)) {
+        return false;
+    }
+    if (!fabricStubClasses.isEmpty()) {
+        cp << fabricStubClasses;
+    }
     args << QStringLiteral("-cp") << cp.join(QDir::listSeparator());
     args << sources;
 
@@ -1725,12 +1911,26 @@ bool PackerPipeline::stepFinalPack(const Config &config,
         packerArgs << QStringLiteral("--keep-plain")
                    << m_fabricKeepPlain.join(QLatin1Char(','));
     }
+    // JNA 必须整包明文:它的 Native 静态初始化会反射查找 com.sun.jna.Pointer,
+    // 而这些类若被加密进载荷,静态块可能先于载荷安装执行 →
+    //   UnsatisfiedLinkError: Can't obtain class com.sun.jna.Pointer
+    // (实测。它同时还会导致程序自己的 frpc 原生库加载失败。)
+    // 只对**真的包含** JNA 的产物生效,由 AhxPacker 自己按前缀筛。
+    packerArgs << QStringLiteral("--keep-plain-prefix")
+               << QStringLiteral("com/sun/jna");
     for (const QString &override : m_fabricResourceOverrides) {
         packerArgs << QStringLiteral("--set-resource") << override;
     }
     if (!signKeyPath.isEmpty()) {
         // 打包末尾对“全部非类文件”算摘要并用这把私钥签名。
         packerArgs << QStringLiteral("--sign-key") << signKeyPath;
+    }
+    // 明确关掉父类重定向(界面上的「隐藏主类」未勾选)。
+    // 注意这不影响 Main-Class —— 载荷必须由桥类安装,详见调用处的说明。
+    if (!bridgeClass.isEmpty() && !config.hideMainClass
+        && config.verifyOptions.kind != VerifyModule::Kind::BukkitPlugin
+        && !config.fabricMod) {
+        packerArgs << QStringLiteral("--no-retarget");
     }
     if (!runTool(config.javaExe, packerArgs,
                  QFileInfo(config.outputJar).absolutePath(), errorMessage)) {

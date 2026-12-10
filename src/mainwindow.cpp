@@ -691,7 +691,8 @@ void MainWindow::onStartObfuscation() {
                           .arg(hideClasses.size()));
     }
     if (chkHideMainClass && !chkHideMainClass->isChecked()) {
-        appendLog("[提示] 未勾选「隐藏主类」,但流水线当前始终由生成的入口拉起主类。");
+        appendLog("[提示] 未勾选「隐藏主类」:不再改写主类父类(保留它原本的继承关系)。");
+        appendLog("       Main-Class 仍指向生成的入口 —— 载荷只能由它安装。");
     }
 
     // ----- 进入忙碌态 -----
@@ -1604,6 +1605,9 @@ bool MainWindow::buildPipelineConfig(PackerPipeline::Config &config,
     config.outputJar = buildOutputJarPath();
     config.originalMainClass = currentPluginMainClass;
     config.verifyOptions = currentVerifyOptions();
+    // 「隐藏主类」:真正传进流水线(以前只打了句提示,勾选完全没生效)。
+    // 关掉时不再改写主类父类 —— GUI / Swing 这类有真实父类的程序必须关掉。
+    config.hideMainClass = chkHideMainClass ? chkHideMainClass->isChecked() : true;
 
     // 「要隐藏的类」→ 这些类会被 NOBF 转成本地代码。
     // 表里给的是原始类名,流水线会在改名映射里把它们翻成混淆后的名字。

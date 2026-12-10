@@ -10,8 +10,30 @@
  * 加壳入口(普通 JAR / Spring Boot 这类有 main 入口的程序)。
  *
  * <p>按打包时的配置依次装配防护模块,然后解密并拉起原程序入口。</p>
+ *
+ * <p>⚠️ 这个类**必须可以被继承**:"隐藏主类"模式下,打包器会把用户主类的父类
+ * 重定向到本类(见 AhxPacker.retargetSuperclass),主类构造器里的
+ * {@code super.<init>()} 也会改指本类。所以:</p>
+ * <ul>
+ *   <li>不能写 {@code final} —— 否则一加载就是
+ *       {@code IncompatibleClassChangeError: cannot inherit from final class}。
+ *       这是真机踩过的坑。</li>
+ *   <li>无参构造器必须可访问(隐式 public 或显式 protected/public)——
+ *       子类的 {@code super()} 调不到就编不过。</li>
+ * </ul>
  */
-public final class {{CLASS}} {
+public class {{CLASS}} {
+
+    /**
+     * 给被重定向的子类用:它们原本的父类常常带参构造,而被改指本类后只会调
+     * {@code super()}。所以这里再给一个 (String) 重载兜底 —— 让"原父类只有一个
+     * String 参数的构造器"这种情况也能编译/链接通过。
+     */
+    protected {{CLASS}}() {
+    }
+
+    protected {{CLASS}}(String ignored) {
+    }
 
     /**
      * 载荷密钥的三个分片(打包时随机生成,每份产物不同)。
@@ -29,9 +51,6 @@ public final class {{CLASS}} {
      * (Lookup#defineClass 要求同包 + 同类加载器),详见 AhxRuntime 的注释。
      */
     private static final String[] LINK = {{DEFINERS}};
-
-    private {{CLASS}}() {
-    }
 
     public static void main(String[] args) throws Exception {
 {{GUARD_CALLS}}
