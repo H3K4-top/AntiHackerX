@@ -292,8 +292,18 @@ public final class AhxPacker {
             effectiveBridge = "";
         }
 
-        if (!bridgeInternal.isEmpty() && allClasses.containsKey(mainInternal)
-                && !noRetarget) {
+        // ⚠️ 关键:主类**不一定在 allClasses 里**。
+        //
+        // NOBF 会把用户选中的类(包括主类)转成 native stub 并从输入 JAR 里
+        // 移走,于是到了这一步 allClasses 里根本找不到主类。
+        // 早期版本的判定写成 `allClasses.containsKey(mainInternal) && ...`,
+        // 结果整段降级被**静默跳过**,effectiveMain 保持用户主类 ——
+        // 而主类已经进了载荷,MANIFEST 却指向它 →
+        //   ClassNotFoundException: client.Launcher
+        // 因此这里必须"找不到主类字节时按最坏情况处理":假定它有真实父类,
+        // 直接降级为「桥类作 Main-Class」。
+        boolean mainLooksInherited = true;
+        if (allClasses.containsKey(mainInternal)) {
             final byte[] mainBytes = allClasses.get(mainInternal);
             final int cpCountM = u2(mainBytes, 8);
             final int[] offM = new int[cpCountM];
@@ -307,18 +317,25 @@ public final class AhxPacker {
                                        u2(mainBytes, offM[nameIdx] + 1),
                                        StandardCharsets.UTF_8);
             }
-            if (!"java/lang/Object".equals(superName)) {
+            mainLooksInherited = !"java/lang/Object".equals(superName);
+            if (mainLooksInherited) {
                 System.out.println("隐藏主类     : **已跳过** —— 主类继承自 "
                         + superName + ",重定向父类会丢失父类能力并导致 VerifyError。");
-                System.out.println("               改用「桥类作为 Main-Class,反射拉起真实入口」;"
-                        + "保护度略低但产物可用。");
-                if (!resources.containsKey("plugin.yml")) {
-                    // 普通 JAR / Spring Boot:MANIFEST 由我们自己写,直接指向桥类。
-                    effectiveMain = bridgeClass;
-                    effectiveBridge = "";       // 不重定向任何类的父类
-                }
-                // Paper 这条路本来就不重定向(见上面的说明),无需改动。
             }
+        } else {
+            System.out.println("隐藏主类     : **已跳过** —— 主类不在输入 JAR 里"
+                    + "(已被原生化/加密),无法安全重定向父类。");
+        }
+
+        if (!bridgeInternal.isEmpty() && mainLooksInherited && !noRetarget) {
+            System.out.println("               改用「桥类作为 Main-Class,反射拉起真实入口」;"
+                    + "保护度略低但产物可用。");
+            if (!resources.containsKey("plugin.yml")) {
+                // 普通 JAR / Spring Boot:MANIFEST 由我们自己写,直接指向桥类。
+                effectiveMain = bridgeClass;
+                effectiveBridge = "";       // 不重定向任何类的父类
+            }
+            // Paper 这条路本来就不重定向(见上面的说明),无需改动。
         }
 
         // 额外的必须明文集合:Fabric 的 mixin 类。

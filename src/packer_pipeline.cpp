@@ -832,22 +832,17 @@ void PackerPipeline::run(const Config &config) {
     }
 
     if (!stepFinalPack(config, userNativeJar, injectDir, keyHex,
-                         // 第 5 参 = **用户主类**(AhxPacker 会拿它去输入 JAR 里
-                         // 找类并钉成明文)。这里绝不能传桥类 —— 桥类是打包器注入
-                         // 的,不在输入 JAR 里,传进去会直接报
-                         //   "在输入 JAR 里找不到主类" (实测踩到)。
+                         // 第 5 参 = **用户主类**(AhxPacker 拿它去输入 JAR 里找类)。
                          config.fabricMod ? fabricBridge : targetClass,
-                         // 第 6 参 = 要重定向父类的桥类;空 = 不重定向。
-                         //   Fabric → 空
-                         //   Paper  → 必须重定向(JavaPlugin 单实例硬检查)
-                         //   普通 JAR 未勾选「隐藏主类」→ 空(保留原有继承关系)
-                         //   普通 JAR 勾选「隐藏主类」→ 桥类
-                         config.fabricMod ? QString()
-                                          : (config.hideMainClass
-                                                     || config.verifyOptions.kind
-                                                                == VerifyModule::Kind::BukkitPlugin
-                                             ? entryClass
-                                             : QString()),
+                         // 第 6 参 = 桥类。**始终传**:
+                         //   AhxPacker 需要靠它把 MANIFEST 的 Main-Class 指向桥类
+                         //   (载荷只能由桥类的 <clinit> 安装)。
+                         //   「要不要重定向父类」由 --no-retarget 单独控制 ——
+                         //   之前在本参数里传空来表示"不重定向",导致 AhxPacker
+                         //   整段逻辑被 bridgeInternal.isEmpty() 跳过,
+                         //   主类被加密却仍出现在 MANIFEST 里 →
+                         //   ClassNotFoundException: <主类>。
+                         config.fabricMod ? fabricBridge : entryClass,
                          signKeyPath, error)) {
         return;
     }
