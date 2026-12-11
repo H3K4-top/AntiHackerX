@@ -149,15 +149,19 @@ jobs:
       - name: 安装 MSYS2 / MinGW-w64 与 Qt6
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          # ⚠️ 不能用 MINGW64:它已被废弃,setup-msys2 会直接报错退出
+          #    "MINGW64 is deprecated. Migrate to UCRT64 or CLANG64"(实测
+          #    v2.1.0 发布时就是这么挂的,错误只有一句 cmd.exe exit code 1,
+          #    真正的提示在 annotation 里)。
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-qt6-base
-            mingw-w64-x86_64-qt6-tools
-            mingw-w64-x86_64-zlib
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-tools
+            mingw-w64-ucrt-x86_64-zlib
             zip
 
       - name: 配置
