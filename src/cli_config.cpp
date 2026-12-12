@@ -1,5 +1,6 @@
 #include "cli_config.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -65,6 +66,11 @@ QString Layout::templateText(const QString &inputJarName) {
       << "antiAgent=false          ; 反 Agent\n"
       << "antiVirtualMachine=false ; 禁止在虚拟机中运行\n"
       << "antiTamper=false         ; 反篡改(对非类文件做 ECDSA 签名)\n"
+      << "; 到期时间:到期后**拒绝启动**(不删任何文件)。\n"
+      << "; 格式 yyyy-MM-dd 或 yyyy-MM-dd HH:mm;留空 = 不限制。\n"
+      << "; 同时会用 JAR 自身的时间戳交叉校验系统时钟 —— 把系统时间往回调\n"
+      << "; 也会被拦下(文件时间戳不会跟着变)。\n"
+      << "timeLimit=\n"
       << "showCopyright=true       ; 启动时展示版权提示\n"
       << "\n"
       << "[" << kGroupClass << "]\n"
@@ -213,6 +219,27 @@ bool load(const QString &configPath, const QString &inputJar,
             boolean(kGroupProtection, "antiTamper", false);
     config.verifyOptions.showCopyright =
             boolean(kGroupProtection, "showCopyright", true);
+    // 到期时间。支持 yyyy-MM-dd 与 yyyy-MM-dd HH:mm。
+    // 留空 = 不启用(保持旧行为)。
+    const QString timeLimit = text(kGroupProtection, "timeLimit", QString());
+    if (!timeLimit.isEmpty()) {
+        QDateTime deadline = QDateTime::fromString(timeLimit, "yyyy-MM-dd HH:mm");
+        if (!deadline.isValid()) {
+            deadline = QDateTime::fromString(timeLimit, "yyyy-MM-dd");
+            if (deadline.isValid()) {
+                // 只给了日期 → 当天 23:59:59 才过期,而不是零点一到就锁死
+                deadline = deadline.addDays(1).addSecs(-1);
+            }
+        }
+        if (!deadline.isValid()) {
+            *errorOut = QStringLiteral(
+                    "[%1] timeLimit 格式不对:%2\n"
+                    "支持 yyyy-MM-dd 或 yyyy-MM-dd HH:mm")
+                                .arg(QString::fromLatin1(kGroupProtection), timeLimit);
+            return false;
+        }
+        config.verifyOptions.timeLimitEpochMs = deadline.toMSecsSinceEpoch();
+    }
 
     // ---- 主类 ----
     config.originalMainClass = text(kGroupMain, "main", QString());

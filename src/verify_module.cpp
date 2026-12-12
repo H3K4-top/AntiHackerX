@@ -124,6 +124,8 @@ const VerifyModule::ResourceEntry VerifyModule::kEmbeddedResources[] = {
     { ":/verify/java/top/h3k4/VirtualMachineGuard.java", "java/top/h3k4/VirtualMachineGuard.java" },
     { ":/verify/java/top/h3k4/AgentGuard.java",          "java/top/h3k4/AgentGuard.java"          },
     { ":/verify/java/top/h3k4/DebugTimerGuard.java",     "java/top/h3k4/DebugTimerGuard.java"     },
+    // 时间限制:到期 / 系统时间被回拨时拒绝启动
+    { ":/verify/java/top/h3k4/TimeLimitGuard.java",      "java/top/h3k4/TimeLimitGuard.java"      },
     // 解密运行时
     { ":/verify/java/top/h3k4/AhxPayload.java",     "java/top/h3k4/AhxPayload.java"     },
     { ":/verify/java/top/h3k4/AhxRuntime.java",     "java/top/h3k4/AhxRuntime.java"     },
@@ -357,6 +359,18 @@ QString VerifyModule::buildGuardCalls(const Options &options, QStringList &outCa
     if (options.antiVirtualMachine) {
         appendCall(QStringLiteral("反虚拟机:固件指纹检测"),
                    QStringLiteral("top.h3k4.VirtualMachineGuard.check();"));
+    }
+    if (options.timeLimitEpochMs > 0) {
+        // 到期时间以**十进制字面量**传入,不放 boolean 常量 —— 见
+        // TimeLimitGuard 的注释:字面量在 javap -c 里一读就出来,
+        // 而这个类会被原生化,想改得动二进制。
+        appendCall(
+            QStringLiteral("时间限制:到期后拒绝启动;并用 JAR 自身的时间戳"
+                           "交叉校验系统时钟(防回拨)"),
+            QStringLiteral("top.h3k4.TimeLimitGuard.arm(%1L);")
+                    .arg(options.timeLimitEpochMs));
+        appendCall(QStringLiteral("时间限制:执行校验"),
+                   QStringLiteral("top.h3k4.TimeLimitGuard.check();"));
     }
     // 版权提示放最后:守卫可能 exit(-1) 或直接把 JVM 打崩,
     // 那种情况下本来也不该弹版权框。

@@ -11,6 +11,7 @@
 #include <QProgressBar>
 #include <QStringList>
 #include <QCheckBox>
+#include <QDateTimeEdit>
 #include <QRadioButton>
 #include <QTableWidget>
 #include <QComboBox>
@@ -138,6 +139,8 @@ private:
     QCheckBox *chkAntiAgent;        // 反 Agent
     QCheckBox *chkAntiTamper;       // 反篡改
     QCheckBox *chkAntiVmRun;        // 反虚拟机内运行
+    QCheckBox *chkTimeLimit;        // 时间限制(到期拒绝启动)
+    QDateTimeEdit *editTimeLimit;   // 到期时间
     QCheckBox *chkVMProtect;        // VM 保护
     QCheckBox *chkCopyright;        // 启动时展示加壳版权提示
 

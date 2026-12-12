@@ -987,6 +987,20 @@ QGroupBox *MainWindow::createPaperPluginGroup(QWidget *parent) {
     chkVMProtect = new QCheckBox("VM 保护", protectGroup);
     chkVMProtect->setToolTip("把关键方法转换为自定义虚拟机字节码后执行");
 
+    chkTimeLimit = new QCheckBox("时间限制", protectGroup);
+    chkTimeLimit->setToolTip(
+            "到期后**拒绝启动**(不会删改你的任何文件)。\n"
+            "同时用 JAR 自身的时间戳交叉校验系统时钟: 把系统时间往回调也会被拦下\n"
+            "(文件时间戳不跟着变)。\n\n"
+            "只能提高绕过成本, 挡不住有针对性的逆向。");
+    editTimeLimit = new QDateTimeEdit(QDateTime::currentDateTime().addDays(30),
+                                      protectGroup);
+    editTimeLimit->setDisplayFormat("yyyy-MM-dd HH:mm");
+    editTimeLimit->setCalendarPopup(true);
+    editTimeLimit->setEnabled(false);
+    connect(chkTimeLimit, &QCheckBox::toggled, editTimeLimit,
+            &QDateTimeEdit::setEnabled);
+
     chkCopyright = new QCheckBox("版权弹窗", protectGroup);
     chkCopyright->setToolTip(
             "启动时展示加壳程序的版权与许可证信息。\n"
@@ -1000,6 +1014,8 @@ QGroupBox *MainWindow::createPaperPluginGroup(QWidget *parent) {
     protectLayout->addWidget(chkAntiVmRun, 1, 0);
     protectLayout->addWidget(chkVMProtect, 1, 1);
     protectLayout->addWidget(chkCopyright, 1, 2);
+    protectLayout->addWidget(chkTimeLimit, 2, 0);
+    protectLayout->addWidget(editTimeLimit, 2, 1, 1, 2);
     protectLayout->setColumnStretch(3, 1);
 
     groupLayout->addWidget(protectGroup);
@@ -1385,6 +1401,9 @@ VerifyModule::Options MainWindow::currentVerifyOptions() const {
     options.antiAgent = chkAntiAgent && chkAntiAgent->isChecked();
     options.antiTamper = chkAntiTamper && chkAntiTamper->isChecked();
     options.antiVirtualMachine = chkAntiVmRun && chkAntiVmRun->isChecked();
+    if (chkTimeLimit && chkTimeLimit->isChecked() && editTimeLimit) {
+        options.timeLimitEpochMs = editTimeLimit->dateTime().toMSecsSinceEpoch();
+    }
     // 没建这个控件时默认开(版权提示是产品要求,默认打开)
     options.showCopyright = !chkCopyright || chkCopyright->isChecked();
 

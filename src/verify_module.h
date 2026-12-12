@@ -50,11 +50,26 @@ public:
         /** 启动时展示加壳版权提示。
          *  有桌面环境弹窗,服务器等无头环境自动退化成日志输出。 */
         bool showCopyright = true;
+
+        /**
+         * 时间限制(到期后拒绝启动)。
+         *
+         * <p>值为到期时间 epoch 毫秒;**0 表示不启用**。
+         * 不用 bool + 单独日期的原因:两者本来就是一体的,分开存容易出现
+         * “开了但日期忘了填”这种半生效状态。</p>
+         *
+         * <p>⚠️ 这个值不能写成 Java 字面量常量:那样 {@code javap -c} 一读就出来,
+         * 改两个字节就绕过了。它作为字符串参数传给 {@link TimeLimitGuard#arm},
+         * 而 TimeLimitGuard 会被 native-obfuscator 搬进原生库。</p>
+         */
+        qint64 timeLimitEpochMs = 0;
+
         Kind kind = Kind::Plain;          // 目标程序形态
 
         /** 是否有任何一项被勾选 */
         bool anyEnabled() const {
-            return antiDebug || antiAgent || antiTamper || antiVirtualMachine;
+            return antiDebug || antiAgent || antiTamper || antiVirtualMachine
+                    || timeLimitEpochMs > 0;
         }
     };
 

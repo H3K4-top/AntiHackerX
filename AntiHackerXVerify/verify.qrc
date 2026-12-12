@@ -17,6 +17,8 @@
         <file alias="java/top/h3k4/VirtualMachineGuard.java">src/main/java/top/h3k4/VirtualMachineGuard.java</file>
         <file alias="java/top/h3k4/AgentGuard.java">src/main/java/top/h3k4/AgentGuard.java</file>
         <file alias="java/top/h3k4/DebugTimerGuard.java">src/main/java/top/h3k4/DebugTimerGuard.java</file>
+        <!-- 时间限制(到期拒绝启动 + 用 JAR 时间戳交叉校验系统时钟) -->
+        <file alias="java/top/h3k4/TimeLimitGuard.java">src/main/java/top/h3k4/TimeLimitGuard.java</file>
 
         <!-- 解密运行时 -->
         <file alias="java/top/h3k4/AhxPayload.java">src/main/java/top/h3k4/AhxPayload.java</file>
