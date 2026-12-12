@@ -51,6 +51,28 @@ public final class TimeLimitGuard {
     /** 到期时间(epoch ms),由打包器注入 */
     private static long expiryMillis;
 
+    /**
+     * 缓存下来的"打包时刻上界",-1 表示尚未计算。
+     *
+     * <p>{@link #check()} 会被注入到每个业务类的每个方法开头,一次程序运行里
+     * 可能被调用**上万次**。如果每次都去读一遍 ZIP 头,光是 IO 就能把启动和
+     * 热路径拖垮 —— 所以只算一次。</p>
+     *
+     * <p>缓存是安全的:同一个进程运行期间 JAR 内容不会变。即使文件被外部替换,
+     * 那些类也已经加载完毕,再读时间戳没有意义。</p>
+     */
+    private static long cachedArtifactTime = -1;
+
+    /**
+     * 已经判定为"通过"的标记。
+     *
+     * <p>一旦确认合法,后续调用直接返回 —— 避免每毫秒都重新比对时间。
+     * 但**到期判定不能缓过这一刻**:如果程序跑过了到期时间,后续调用仍应
+     * 被拦下(这正是时间限制的语义)。所以这里只缓存"时钟校验"的结果,
+     * 到期判定每次都做(它只是一次 long 比较,便宜)。</p>
+     */
+    private static boolean clockVerified;
+
     private TimeLimitGuard() {
     }
 
@@ -63,33 +85,37 @@ public final class TimeLimitGuard {
         expiryMillis = deadlineEpochMillis;
     }
 
-    /** 由桥类的 main 开头调用:过期或时钟异常时直接退出。 */
+    /**
+     * 校验:到期 / 时钟回拨时直接退出。
+     *
+     * <p>这个方法会被注入到**每个业务类的每个方法开头**,所以必须极轻量:
+     * 热路径上通常只是两次 long 比较。</p>
+     */
     public static void check() {
         final long now = System.currentTimeMillis();
 
-        // ---- 1. 到期判定 ----
+        // ---- 1. 到期判定(每次都要做,不能缓存)—— 一次比较而已 ----
         if (expiryMillis > 0 && now > expiryMillis) {
             fail("已过期(到期时间 " + format(expiryMillis) + ")");
         }
 
         // ---- 2. 防回拨:与自身 JAR 的时间戳交叉校验 ----
-        final long artifactTime = oldestArtifactTime();
+        // 已确认过就跳过,避免上万次调用重复解析 ZIP
+        if (clockVerified) {
+            return;
+        }
+        long artifactTime = cachedArtifactTime;
+        if (artifactTime < 0) {
+            artifactTime = oldestArtifactTime();
+            cachedArtifactTime = artifactTime;
+        }
         if (artifactTime > 0 && now < artifactTime - CLOCK_TOLERANCE_MS) {
             fail("系统时间异常(当前 " + format(now) + " 早于程序打包时间 "
                  + format(artifactTime) + ")");
         }
+        clockVerified = true;
     }
 
-    /**
-     * 取"打包时刻"的下界:JAR 里所有条目时间戳中**最早**的那个。
-     *
-     * <p>为什么用最早而不是最晚:打包是逐个写入条目的,每个条目记的是写入时刻,
-     * 所以最早的那个最接近"开始打包的时刻"。用它的好处是不会因为某个条目
-     * 时间异常(比如从旧 JAR 原样保留的条目)而把阈值抬得过高,造成误判。</p>
-     *
-     * <p>取不到(不是从 JAR 启动、或权限不足)时返回 0 —— 此时只做到期判定,
-     * 不做回拨判定,避免在打包/调试环境下误杀。</p>
-     */
     /**
      * 取"打包时刻"的**上界**:JAR 里所有条目时间戳中**最晚**的那个。
      *

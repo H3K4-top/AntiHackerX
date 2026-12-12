@@ -435,6 +435,18 @@ PackerPipeline::Config PackerPipeline::defaultConfig() {
     config.ahxPackerSrc = firstExisting({
         projectRoot + "/AntiHackerXVerify/tools/AhxPacker.java",
     });
+    config.ahxInjectSrc = firstExisting({
+        projectRoot + "/AntiHackerXVerify/tools/AhxInject.java",
+    });
+    // ASM:AhxInject 唯一的依赖。优先用随程序分发的副本(导到 bin/libs/),
+    // 开发机上退回本地 Maven 仓库,最后再退回仓库里的 libs/。
+    config.asmJar = newestExisting({
+        appDir + "/libs/asm-9.6.jar",
+        appDir + "/libs/asm.jar",
+        projectRoot + "/libs/asm-9.6.jar",
+        QDir::homePath() + "/.m2/repository/org/ow2/asm/asm/9.6/asm-9.6.jar",
+        QDir::homePath() + "/.m2/repository/org/ow2/asm/asm/9.8/asm-9.8.jar",
+    });
 
     return config;
 }
@@ -1010,6 +1022,74 @@ bool PackerPipeline::stepPrepareFabricMod(const Config &config,
     return true;
 }
 
+bool PackerPipeline::stepInjectTimeGuard(const Config &config,
+                                         const QString &jarPath,
+                                         QString &errorMessage) {
+    // AhxInject 依赖 ASM。两条获取路径,优先级与 AhxPacker 的做法一致:
+    //   1. 磁盘上有源码 → 直接用(开发时改完立刻生效)
+    //   2. 没有 → 从内嵌资源释放一份(发布版用户机器上没有 tools/ 目录)
+    QString injectSrc = config.ahxInjectSrc;
+    const QString workDir = QFileInfo(jarPath).absolutePath();
+    if (injectSrc.isEmpty() || !QFileInfo::exists(injectSrc)) {
+        const QString staged =
+                QDir(workDir).filePath(QStringLiteral("AhxInject.java"));
+        if (!releaseResource(QStringLiteral(":/verify/tools/AhxInject.java"),
+                             staged, errorMessage)) {
+            errorMessage = QStringLiteral(
+                    "未找到 AhxInject.java(磁盘上没有 %1,内嵌资源也读不到:%2)")
+                                   .arg(config.ahxInjectSrc, errorMessage);
+            return false;
+        }
+        injectSrc = staged;
+        emit log(QStringLiteral("AhxInject.java 从内嵌资源释放: %1").arg(staged));
+    }
+
+    if (config.asmJar.isEmpty() || !QFileInfo::exists(config.asmJar)) {
+        errorMessage = QStringLiteral(
+                "未找到 ASM(时间校验注入需要 asm-9.x.jar)。"
+                "请把它放到程序目录下的 libs/asm-9.6.jar");
+        return false;
+    }
+
+    // 输出到临时文件,成功后再替换 —— 注入失败时绝不能留下半成品的 JAR。
+    const QString outTmp = jarPath + QStringLiteral(".injected");
+
+    // 白名单前缀来自 AhxPacker 那边的判定会晚于这一步,所以这里不设 --prefix,
+    // 由 AhxInject 自己的排除表挡掉 JDK / 注解 / 本项目的运行时类。
+    // 用户勾选了「要隐藏的类」时**不能**据此缩小范围:那些类恰恰最该被注入。
+    //
+    // 注意启动方式:AhxInject 是**单文件源码**,必须把 .java 路径本身作为
+    // 主参数传给 java(JDK 11+ 的单文件源码模式),不能写成 `-cp ... AhxInject`
+    // —— 那样 java 会去 classpath 里找一个并不存在的 .class。
+    QStringList args;
+    args << QStringLiteral("-cp") << config.asmJar
+         << injectSrc
+         << QStringLiteral("--in") << jarPath
+         << QStringLiteral("--out") << outTmp
+         << QStringLiteral("--guard") << QStringLiteral("top/h3k4/TimeLimitGuard")
+         << QStringLiteral("--deadline")
+         << QString::number(config.verifyOptions.timeLimitEpochMs);
+
+    QString toolError;
+    if (!runTool(config.javaExe, args, workDir, toolError)) {
+        errorMessage = QStringLiteral("时间校验注入失败:%1").arg(toolError);
+        QFile::remove(outTmp);
+        return false;
+    }
+    if (!QFileInfo::exists(outTmp) || QFileInfo(outTmp).size() <= 0) {
+        errorMessage = QStringLiteral("时间校验注入未产出文件:%1").arg(outTmp);
+        QFile::remove(outTmp);
+        return false;
+    }
+    if (!QFile::remove(jarPath) || !QFile::rename(outTmp, jarPath)) {
+        errorMessage = QStringLiteral("无法用注入结果替换原 JAR:%1").arg(jarPath);
+        QFile::remove(outTmp);
+        return false;
+    }
+    emit log(QStringLiteral("时间校验已注入每个业务类(到期/回拨检查分散到各方法开头)"));
+    return true;
+}
+
 bool PackerPipeline::stepObfuscateUser(const Config &config, const QString &workDir,
                                        QString &userJar, QString &mappingFile,
                                        QString &errorMessage) {
@@ -1022,6 +1102,18 @@ bool PackerPipeline::stepObfuscateUser(const Config &config, const QString &work
     if (!QFile::copy(config.inputJar, stagedInput)) {
         errorMessage = QStringLiteral("无法复制输入 JAR 到 %1").arg(stagedInput);
         return false;
+    }
+
+    // ---- 注入时间校验(必须在混淆之前) ----
+    //
+    // 为什么必须在混淆前:注入要给每个方法插一条 invokestatic,指向本类里
+    // 新生成的私有校验方法。混淆器后面会重映射方法名,跟着一起改就对了;
+    // 反过来(先混淆再注入)的话,我们手里的类名已经和 mapping 对不上,
+    // 而且混淆器可能已经删掉了未引用的合成方法 —— 插进去的调用会失效。
+    if (config.injectTimeGuard && config.verifyOptions.timeLimitEpochMs > 0) {
+        if (!stepInjectTimeGuard(config, stagedInput, errorMessage)) {
+            return false;
+        }
     }
     const QString outJar = QDir(workDir).filePath(QStringLiteral("input_obf.jar"));
 

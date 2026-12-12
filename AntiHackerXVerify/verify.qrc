@@ -42,5 +42,8 @@
         <file alias="tools/AhxPacker.java">tools/AhxPacker.java</file>
         <!-- 签名密钥生成。和 AhxPacker 一样是单文件源码启动,不依赖源码树。 -->
         <file alias="tools/AhxSign.java">tools/AhxSign.java</file>
+        <!-- 时间校验注入器:把到期/回拨检查分散到每个业务类的每个方法开头。
+             依赖 ASM(不进 qrc —— 二进制 jar 太大,由 libs/asm-9.6.jar 提供)。 -->
+        <file alias="tools/AhxInject.java">tools/AhxInject.java</file>
     </qresource>
 </RCC>

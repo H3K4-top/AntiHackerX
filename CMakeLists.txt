@@ -92,6 +92,24 @@ install(TARGETS ${PROJECT_NAME}
     RUNTIME DESTINATION bin
 )
 
+# 把随源码分发的运行时 jar 复制到可执行文件旁边的 libs/。
+#
+# 为什么需要这一步:packer_pipeline 只认 <appDir>/libs/*.jar。
+# libs/ 里一部分是首次启动时自动下载的(JOBF / NOBF / zig),不该进版本库;
+# 但 asm-*.jar 是 AhxInject 的硬依赖,**必须**随包分发 —— 用户机器上
+# 没有 Maven 仓库可以回退,少了它「时间校验注入」直接失败。
+file(GLOB AHX_BUNDLED_JARS "${CMAKE_SOURCE_DIR}/libs/*.jar")
+if(AHX_BUNDLED_JARS)
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+                "$<TARGET_FILE_DIR:${PROJECT_NAME}>/libs"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${AHX_BUNDLED_JARS}
+                "$<TARGET_FILE_DIR:${PROJECT_NAME}>/libs/"
+        COMMENT "复制运行时 jar 到 bin/libs/"
+    )
+endif()
+
 # Windows 特定设置
 if(WIN32)
     set_target_properties(${PROJECT_NAME} PROPERTIES

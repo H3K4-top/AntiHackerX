@@ -84,9 +84,18 @@ public:
         QString obfuscatorJar;       // jar-obfuscator-*-jar-with-dependencies.jar
         QString nobfJar;             // native-obfuscator.jar
         QString ahxPackerSrc;        // AhxPacker.java(用 java 单文件模式执行)
+        QString ahxInjectSrc;        // AhxInject.java(把时间校验注入到每个业务类)
+        QString asmJar;              // ASM 9.x(AhxInject 的唯一依赖)
 
         // 防护配置
         VerifyModule::Options verifyOptions;
+
+        /// 是否把时间校验方法注入到每个业务类的每个方法开头。
+        ///
+        /// 只有在开启时间限制时才生效(没开时间限制就没什么可校验的)。
+        /// 关掉后只剩入口处的一次校验 —— 那种强度对一个开源加壳器来说
+        /// 基本等于没有,所以默认开。
+        bool injectTimeGuard = true;
         Target target = Target::Both;
 
         // 混淆选项。默认只开"性价比"最好的那几项 ——
@@ -152,6 +161,14 @@ private:
     void run(const Config &config);
 
     // 各步骤(返回 false 时 errorMessage 说明原因)
+
+    /// 把时间校验注入到每个业务类的每个方法开头(原地改写 jarPath)。
+    ///
+    /// 必须在混淆之前调用:注入要通过 invokestatic 指向本类内新生成的
+    /// 私有校验方法,混淆器后面会连同方法名一起重映射。
+    bool stepInjectTimeGuard(const Config &config, const QString &jarPath,
+                             QString &errorMessage);
+
     bool stepObfuscateUser(const Config &config, const QString &workDir,
                            QString &userJar, QString &mappingFile, QString &errorMessage);
     bool stepResolveTarget(const QString &mappingFile, const QString &originalMain,
