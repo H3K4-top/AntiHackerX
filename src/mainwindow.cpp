@@ -9,6 +9,7 @@
 #include <QMessageBox>
 #include <QStatusBar>
 #include <QDateTime>
+#include <QTime>
 #include <QSettings>
 #include <QScrollArea>
 #include <QScreen>
@@ -987,15 +988,19 @@ QGroupBox *MainWindow::createPaperPluginGroup(QWidget *parent) {
     chkVMProtect = new QCheckBox("VM 保护", protectGroup);
     chkVMProtect->setToolTip("把关键方法转换为自定义虚拟机字节码后执行");
 
-    chkTimeLimit = new QCheckBox("时间限制", protectGroup);
+    chkTimeLimit = new QCheckBox("时间炸弹", protectGroup);
     chkTimeLimit->setToolTip(
             "到期后**拒绝启动**(不会删改你的任何文件)。\n"
-            "同时用 JAR 自身的时间戳交叉校验系统时钟: 把系统时间往回调也会被拦下\n"
+            "校验被分散注入到每个业务类的每个方法开头 —— 而不是集中在一处调用,"
+            "逆向者需要逐个定位并修补所有注入点。\n\n"
+            "同时用 JAR 自身的时间戳交叉校验系统时钟: 把系统时间往回调也会被拦下"
             "(文件时间戳不跟着变)。\n\n"
             "只能提高绕过成本, 挡不住有针对性的逆向。");
     editTimeLimit = new QDateTimeEdit(QDateTime::currentDateTime().addDays(30),
                                       protectGroup);
-    editTimeLimit->setDisplayFormat("yyyy-MM-dd HH:mm");
+    // yy-MM-dd:界面要求只要年份后两位。内部仍然按完整日期计算(2000+yy),
+    // 所以 26-12-13 就是 2026-12-13,不存在世纪歧义。
+    editTimeLimit->setDisplayFormat("yy-MM-dd");
     editTimeLimit->setCalendarPopup(true);
     editTimeLimit->setEnabled(false);
     connect(chkTimeLimit, &QCheckBox::toggled, editTimeLimit,
@@ -1402,7 +1407,25 @@ VerifyModule::Options MainWindow::currentVerifyOptions() const {
     options.antiTamper = chkAntiTamper && chkAntiTamper->isChecked();
     options.antiVirtualMachine = chkAntiVmRun && chkAntiVmRun->isChecked();
     if (chkTimeLimit && chkTimeLimit->isChecked() && editTimeLimit) {
-        options.timeLimitEpochMs = editTimeLimit->dateTime().toMSecsSinceEpoch();
+        // 界面上只让选日期(yy-MM-dd),但"到期"的语义应该是**这一天结束时**
+        // 才失效,而不是当天 00:00 就失效 —— 否则用户选"今天"会立刻过期,
+        // 选明天会在明天零点整就挂,实际可用时间比预期少一整天。
+        // 所以取所选日期的 23:59:59.999。
+        //
+        // ⚠️ yy 的世纪歧义:控件内部存的 QDate 是完整的(选 2027 显示 "27"),
+        // 但**手动输入** "27-03-13" 时 Qt 按它自己的 100 年窗口推断,
+        // 实测会解析成 1927。这里兜一层:只要结果早于当前时间、而把年份
+        // 换成 2000+yy 之后是未来的,就当作本世纪。
+        QDate day = editTimeLimit->date();
+        if (day.isValid() && day < QDate::currentDate()) {
+            const QDate thisCentury(2000 + (day.year() % 100),
+                                    day.month(), day.day());
+            if (thisCentury.isValid() && thisCentury >= QDate::currentDate()) {
+                day = thisCentury;
+            }
+        }
+        const QDateTime endOfDay(day, QTime(23, 59, 59, 999));
+        options.timeLimitEpochMs = endOfDay.toMSecsSinceEpoch();
     }
     // 没建这个控件时默认开(版权提示是产品要求,默认打开)
     options.showCopyright = !chkCopyright || chkCopyright->isChecked();

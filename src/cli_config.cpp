@@ -1,6 +1,7 @@
 #include "cli_config.h"
 
 #include <QDateTime>
+#include <QRegularExpression>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -66,10 +67,12 @@ QString Layout::templateText(const QString &inputJarName) {
       << "antiAgent=false          ; 反 Agent\n"
       << "antiVirtualMachine=false ; 禁止在虚拟机中运行\n"
       << "antiTamper=false         ; 反篡改(对非类文件做 ECDSA 签名)\n"
-      << "; 到期时间:到期后**拒绝启动**(不删任何文件)。\n"
-      << "; 格式 yyyy-MM-dd 或 yyyy-MM-dd HH:mm;留空 = 不限制。\n"
-      << "; 同时会用 JAR 自身的时间戳交叉校验系统时钟 —— 把系统时间往回调\n"
-      << "; 也会被拦下(文件时间戳不会跟着变)。\n"
+      << "; 时间炸弹:到期后**拒绝启动**(不删任何文件)。\n"
+      << "; 格式 yyyy-MM-dd 或 yyyy-MM-dd HH:mm;只写日期时算到当天 23:59:59。\n"
+      << "; 留空 = 不限制。\n"
+      << "; 校验被**分散注入**到每个业务类的每个方法开头(不是一个集中的调用点),\n"
+      << "; 同时用 JAR 自身的时间戳交叉校验系统时钟 —— 把系统时间往回调也会被\n"
+      << "; 拦下(文件时间戳不会跟着变)。\n"
       << "timeLimit=\n"
       << "showCopyright=true       ; 启动时展示版权提示\n"
       << "\n"
@@ -219,22 +222,54 @@ bool load(const QString &configPath, const QString &inputJar,
             boolean(kGroupProtection, "antiTamper", false);
     config.verifyOptions.showCopyright =
             boolean(kGroupProtection, "showCopyright", true);
-    // 到期时间。支持 yyyy-MM-dd 与 yyyy-MM-dd HH:mm。
+    // 时间炸弹。支持 yyyy-MM-dd、yy-MM-dd 以及它们后面加 HH:mm。
     // 留空 = 不启用(保持旧行为)。
     const QString timeLimit = text(kGroupProtection, "timeLimit", QString());
     if (!timeLimit.isEmpty()) {
-        QDateTime deadline = QDateTime::fromString(timeLimit, "yyyy-MM-dd HH:mm");
-        if (!deadline.isValid()) {
-            deadline = QDateTime::fromString(timeLimit, "yyyy-MM-dd");
+        // 先按完整年份解析;失败再试两位年份。
+        //
+        // 两位年份**必须**自己补成 2000+yy,不能让 Qt 推断:
+        // QDate::fromString("27-03-13", "yy-MM-dd") 实测返回 **1927**,
+        // 因为它按"当前时间前后 100 年"的窗口猜。这里的目标是给程序定期,
+        // 1927 只会让产物一启动就过期。
+        QDateTime deadline;
+        const QStringList fullFormats = {
+            QStringLiteral("yyyy-MM-dd HH:mm"),
+            QStringLiteral("yyyy-MM-dd"),
+        };
+        for (const QString &fmt : fullFormats) {
+            deadline = QDateTime::fromString(timeLimit, fmt);
             if (deadline.isValid()) {
-                // 只给了日期 → 当天 23:59:59 才过期,而不是零点一到就锁死
-                deadline = deadline.addDays(1).addSecs(-1);
+                break;
             }
+        }
+        if (!deadline.isValid()) {
+            // 两位年份:先把 yy 前面的两位数字补成 20xx,再按完整格式解析
+            static const QRegularExpression shortDate(
+                    QStringLiteral("^(\\d{2})-(\\d{2})-(\\d{2})(?:\\s+(\\d{2}):(\\d{2}))?$"));
+            const QRegularExpressionMatch m = shortDate.match(timeLimit.trimmed());
+            if (m.hasMatch()) {
+                const QString expanded =
+                        QStringLiteral("20%1-%2-%3").arg(m.captured(1), m.captured(2),
+                                                         m.captured(3))
+                        + (m.captured(4).isEmpty()
+                                   ? QString()
+                                   : QStringLiteral(" %1:%2").arg(m.captured(4),
+                                                                  m.captured(5)));
+                deadline = QDateTime::fromString(expanded, QStringLiteral("yyyy-MM-dd HH:mm"));
+                if (!deadline.isValid()) {
+                    deadline = QDateTime::fromString(expanded, QStringLiteral("yyyy-MM-dd"));
+                }
+            }
+        }
+        if (deadline.isValid() && deadline.time() == QTime(0, 0, 0)) {
+            // 只给了日期 → 当天最后一刻才过期,而不是零点一到就锁死
+            deadline = deadline.addDays(1).addMSecs(-1);
         }
         if (!deadline.isValid()) {
             *errorOut = QStringLiteral(
                     "[%1] timeLimit 格式不对:%2\n"
-                    "支持 yyyy-MM-dd 或 yyyy-MM-dd HH:mm")
+                    "支持 yyyy-MM-dd、yy-MM-dd,后面可加 HH:mm")
                                 .arg(QString::fromLatin1(kGroupProtection), timeLimit);
             return false;
         }
