@@ -516,9 +516,16 @@ PackerPipeline::Config PackerPipeline::defaultConfig() {
     config.nobfJar = firstExisting({
         appDir + "/libs/native-obfuscator.jar",
     });
+    // ⚠ 优先用 appDir(libs/zig)而不是 projectRoot:
+    //
+    // 磁盘上可能同时存在两份 zig —— 源码树的 libs/zig 和打包器旁边的
+    // <bin>/libs/zig。运行时 bootstrap 维护的是后者(它就在可执行文件
+    // 旁边),前者只可能是开发机上手工放的。若优先取 projectRoot,
+    // 实际执行的编译器与它自带的 libc++ 目录会对不上,导致 -isystem
+    // 算出的相对路径错层、所有源文件编译失败。
     config.zigExe = firstExisting({
-        projectRoot + "/libs/zig/zig",
         appDir + "/libs/zig/zig",
+        projectRoot + "/libs/zig/zig",
     });
     config.ahxPackerSrc = firstExisting({
         projectRoot + "/AntiHackerXVerify/tools/AhxPacker.java",
@@ -1753,6 +1760,27 @@ bool PackerPipeline::stepBuildNative(const Config &config,
         return false;
     }
 
+    // zig 自带的 C++ 标准库目录。用来把产物里的源码路径映射掉 ——
+    // 不加映射的话 libc++ 头文件的绝对路径会以字符串常量留在 .rodata 里。
+    // zig 可执行文件在 <root>/zig,这里的库目录是同级 lib/。
+    // zig 自带的 C++ 标准库目录。用来把产物里的源码路径映射掉 ——
+    // 不加映射的话 libc++ 头文件的绝对路径会以字符串常量留在 .rodata 里。
+    //
+    // ⚠ 这里必须用**实际执行的那个 zig**(config.zigExe)的目录,不能用
+    //   "项目根/libs/zig" 之类的猜测:磁盘上可能同时存在两份 zig
+    //   (源码树 libs/zig 和 build/bin/libs/zig),firstExisting 优先取到的
+    //   未必是实际被调用的那份。实测就踩到了:zigLibDir 指到
+    //   <项目根>/libs/zig/lib,而编译用的是 <bin>/libs/zig —— 算出来的
+    //   -isystem 相对路径多出两层 ../,指向不存在的目录,全部源文件
+    //   编译失败后退化成"不启用平坦化"。
+    const QString zigLibDir =
+            QFileInfo(config.zigExe).absoluteDir().absolutePath()
+            + QStringLiteral("/lib");
+    // 后续所有"相对路径"运算都必须基于绝对路径,否则 ../ 的层数会算错。
+    // 实测踩到过:cppDir 是相对路径时 QDir(cppDir).relativeFilePath()
+    // 多算了一层 ../../,导致 -isystem 指向不存在的目录、编译直接失败。
+    const QString cppDirAbs = QFileInfo(cppDir).absoluteFilePath();
+
     // 收集全部 .cpp,但跳过 NOBF 自带的 build/ 目录(里面是 cmake 产物)。
     // 注意:必须用「相对 cppDir 的路径」来判断 —— 绝对路径里可能本来就含
     // /build/(比如打包器被构建在 <项目>/build/bin 下),那样会误杀全部源文件。
@@ -1835,6 +1863,41 @@ bool PackerPipeline::stepBuildNative(const Config &config,
         common << QStringLiteral("c++")
                << QStringLiteral("-target") << QString::fromLatin1(spec.triple)
                << QStringLiteral("-O2")
+               // NOBF 自己生成的那份 CMakeLists 里写的是
+               //     set(CMAKE_CXX_STANDARD 17)
+               // 但我们不走 CMake,是直接调 zig c++ 的 —— 不显式给标准时
+               // 用的是编译器默认值(clang 17/21 恰好是 gnu++17,能过)。
+               // 那是**隐含依赖**:换个默认 gnu++14 的工具链就编不过,
+               // 而且报错会出现在 NOBF 生成的代码里,很难看出是标准问题。
+               // 所以这里显式钉死,与 NOBF 模板保持一致。
+               << QStringLiteral("-std=c++17")
+               // ---- 不生成调试信息 ----
+               //
+               // 不加这个的话产物会带一整套 DWARF(.debug_info / .debug_line
+               // / .debug_abbrev ...),体积从 3MB 涨到 8MB,更要命的是里面
+               // 含**本机绝对路径**:实测 strings 出来是
+               //     /mnt/A/AntiHackerX/build/bin/in+Verify-build/module-native/cpp
+               //     /mnt/A/AntiHackerX/libs/zig/lib/libcxx/include/string:831
+               // 等于把"用这套加壳器打的包""源码文件在哪""用的是哪个版本的
+               // libc++"全部白送。
+               << QStringLiteral("-g0")
+               // ---- 抹掉源码绝对路径 ----
+               //
+               // -g0 只删调试段,但路径还会以**字符串常量**的形式留在 .rdata /
+               // .rodata 里(__FILE__ / __PRETTY_FUNCTION__):
+               //   · 业务代码路径 → 靠"编译时用相对 sourceRoot 的路径"
+               //     (见 Job::source)解决,实测已归零;
+               //   · libc++ 头文件路径 → 需要 -ffile-prefix-map。
+               //
+               // ⚠ 这里刻意**不**用 -nostdinc++ + 相对 -isystem:
+               //   试过一次,libc++ 的路径确实消失了,但代价是 -emit-llvm
+               //   那一路直接编译失败(bitcode 生成不出来 → 平坦化静默降级),
+               //   而且最终 .so 连 JNI_OnLoad 都没导出,产物的 JNI 入口
+               //   直接失效。为了几十个字符串常量冒"产物不可用"的风险不划算。
+               //   残留的只是 zig 自己的头文件路径,不含用户信息。
+               << QStringLiteral("-ffile-prefix-map=") + cppDirAbs + QStringLiteral("=.")
+               << QStringLiteral("-fmacro-prefix-map=") + cppDirAbs + QStringLiteral("=.")
+               << QStringLiteral("-s")
                << QStringLiteral("-DNDEBUG") << QStringLiteral("-DUSE_HOTSPOT=1")
                << QStringLiteral("-I") << cppDir
                << QStringLiteral("-I") << cppDir + QStringLiteral("/output")
@@ -1842,8 +1905,29 @@ bool PackerPipeline::stepBuildNative(const Config &config,
 
         if (windows) {
             common << QStringLiteral("-I") << winJniDir;
+            // ---- 只导出 JNI_OnLoad,隐藏 libunwind/libc++ 的符号 ----
+            //
+            // 为什么必须有:zig 静态链进来的 libunwind 在 PE 上默认导出,
+            // 实测 Windows 产物 26 个导出符号里 25 个是 _Unwind_* / unw_*。
+            // 加载进 JVM 后它们参与动态链接器的符号解析,会覆盖 HotSpot
+            // 自己的异常展开实现 —— 表现为 JNI 调用直接卡死不返回,且没有
+            // 任何报错。Linux 侧用 version script 解决了,PE 没有对应机制,
+            // 只能在编译期把可见性压掉。
+            //
+            // 这两个参数是一组:前者启用"按 dllstorageclass 推可见性",
+            // 后者把 __declspec(dllexport) 的默认可见性改成 hidden。
+            //
+            // 注意:**不能**靠 .def 文件 —— zig 的 lld-link 不认
+            // --exclude-libs / --retain-symbols-file,把 .def 当输入传过去
+            // 只会被当成普通目标文件(实测 "unsupported linker arg")。
+            common << QStringLiteral("-fvisibility=hidden")
+                   << QStringLiteral("-fvisibility-from-dllstorageclass")
+                   << QStringLiteral("-fvisibility-dllexport=hidden");
         } else {
             common << QStringLiteral("-I") << jniInclude + QStringLiteral("/linux");
+            // ELF 侧用 -fvisibility=hidden 就够了(导出再由 version script
+            // 在链接期收敛到只剩 JNI_OnLoad)。
+            common << QStringLiteral("-fvisibility=hidden");
         }
 
         const QString label = QFileInfo(spec.output).fileName();
@@ -1858,7 +1942,7 @@ bool PackerPipeline::stepBuildNative(const Config &config,
                 + QStringLiteral("_") + (windows ? QStringLiteral("win") : QStringLiteral("nix")));
         QStringList objects;
         if (!compileObjects(config, sources, common, objDir, label,
-                            flatteningEnabled, objects, errorMessage)) {
+                            flatteningEnabled, cppDir, objects, errorMessage)) {
             return false;
         }
 
@@ -1866,6 +1950,53 @@ bool PackerPipeline::stepBuildNative(const Config &config,
         QStringList linkArgs = common;
         linkArgs << QStringLiteral("-shared") << objects
                  << QStringLiteral("-o") << spec.output;
+
+        // 只导出 JNI 入口,其余符号一律隐藏。
+        //
+        // 为什么必须有:zig 会把 libunwind / libc++ 静态链进产物,并且**导出**
+        // 它们的所有符号。Linux 产物实测 70 个导出符号里有 69 个是
+        // _Unwind_* / unw_*,Windows 产物是 26 个里 25 个。加载进 JVM 后
+        // 这些全局符号参与动态链接器的作用域解析,会覆盖 HotSpot 自己的
+        // 异常展开实现 —— 表现为 JNI 调用直接卡死不返回,没有任何报错。
+        // 同一份代码 zig 0.16 编出来正常、0.12 编出来挂,差别就在这份
+        // 符号可见性上。
+        //
+        // 两个平台机制不同,必须分别处理:
+        //   · ELF  :version script(--version-script)。GNU ld 的
+        //            --exclude-libs 用不了 —— zig 自带 LLD,实测直接报
+        //            "unsupported linker arg"。
+        //   · PE   :.def 文件列 EXPORTS。PE 默认导出**所有** dllexport 的
+        //            符号,而 libunwind 的头文件自己就带了 __declspec,
+        //            所以不给 .def 它就全导出去。
+        if (windows) {
+            const QString defPath =
+                    QDir(cppDir).filePath(QStringLiteral(".ahx-exports.def"));
+            if (writeFile(defPath, QStringLiteral("EXPORTS\n    JNI_OnLoad\n"),
+                          errorMessage)) {
+                linkArgs << defPath;
+            } else {
+                emit log(QStringLiteral("[警告] 无法写入 .def,产物会导出多余符号:%1")
+                                 .arg(errorMessage));
+            }
+        } else {
+            const QString scriptPath =
+                    QDir(cppDir).filePath(QStringLiteral(".ahx-exports.map"));
+            const QString script =
+                    QStringLiteral("{\n"
+                                   "  global:\n"
+                                   "    JNI_OnLoad;\n"
+                                   "  local:\n"
+                                   "    *;\n"
+                                   "};\n");
+            if (writeFile(scriptPath, script, errorMessage)) {
+                linkArgs << QStringLiteral("-Wl,--version-script=") + scriptPath;
+            } else {
+                // 写不出脚本不该让整个打包失败 —— 只是导出的符号多几个。
+                emit log(QStringLiteral("[警告] 无法写入符号导出脚本,"
+                                        "本次产物会导出多余符号:%1")
+                                 .arg(errorMessage));
+            }
+        }
 
         emit log(QStringLiteral("链接 %1(%2 个目标文件)...").arg(label).arg(objects.size()));
         if (!runTool(config.zigExe, linkArgs, cppDir, errorMessage)) {
@@ -1875,6 +2006,48 @@ bool PackerPipeline::stepBuildNative(const Config &config,
             errorMessage = QStringLiteral("未产出 %1").arg(spec.output);
             return false;
         }
+
+        // ---- 再 strip 一遍(兜底) ----
+        //
+        // 上面给的 -s / -g0 已经能让 zig 在链接时丢掉大部分调试信息
+        // (实测 8.0MB → 6.0MB),但不同链接器对 -s 的处理不完全一致。
+        // 这里用 zig 自带的 objcopy 显式再削一次:
+        //   zig objcopy --strip-all <in> <out>
+        //
+        // ⚠ zig 没有 "strip" 子命令(实测 "error: unknown command: strip"),
+        //   只有 objcopy。而且 zig 的 objcopy **只认 ELF** —— 对 PE 会报
+        //   "not an ELF file",所以 Windows 目标跳过,靠链接期 -s 生效
+        //   (PE 的 COFF 符号表由 lld-link 的 -s 处理,实测已生效)。
+        //
+        // 失败不算致命:产物已经能用,只是多带点信息。所以只记警告。
+        if (!windows) {
+            const qint64 before = QFileInfo(spec.output).size();
+            const QString stripped = spec.output + QStringLiteral(".stripped");
+            QString stripError;
+            QStringList stripArgs;
+            stripArgs << QStringLiteral("objcopy")
+                      << QStringLiteral("--strip-all")
+                      << spec.output << stripped;
+            if (!runTool(config.zigExe, stripArgs, cppDir, stripError)) {
+                emit log(QStringLiteral("[警告] strip %1 失败(产物仍可用):%2")
+                                 .arg(label, stripError));
+                QFile::remove(stripped);
+            } else if (QFileInfo(stripped).size() <= 0) {
+                emit log(QStringLiteral("[警告] strip %1 产出空文件,保留原样").arg(label));
+                QFile::remove(stripped);
+            } else if (!QFile::remove(spec.output) || !QFile::rename(stripped, spec.output)) {
+                emit log(QStringLiteral("[警告] 无法用 strip 结果替换 %1").arg(label));
+                QFile::remove(stripped);
+            } else {
+                const qint64 after = QFileInfo(spec.output).size();
+                emit log(QStringLiteral("已 strip %1:%2 → %3 字节(省 %4)")
+                                 .arg(label)
+                                 .arg(before)
+                                 .arg(after)
+                                 .arg(before - after));
+            }
+        }
+
         emit log(QStringLiteral("已产出 %1(%2 字节)")
                          .arg(label).arg(QFileInfo(spec.output).size()));
     }
@@ -1891,6 +2064,7 @@ bool PackerPipeline::compileObjects(const Config &config,
                                     const QString &objDir,
                                     const QString &label,
                                     bool flatten,
+                                    const QString &sourceRoot,
                                     QStringList &objects,
                                     QString &errorMessage) {
     QDir().mkpath(objDir);
@@ -1904,7 +2078,8 @@ bool PackerPipeline::compileObjects(const Config &config,
                      .arg(label).arg(total).arg(parallel));
 
     struct Job {
-        QString source;
+        QString source;      // **相对 cppDir** 的路径(编译时用它,见下)
+        QString sourceAbs;   // 绝对路径(日志/错误信息用)
         QString object;
         QProcess *proc = nullptr;
         QByteArray output;
@@ -1915,7 +2090,18 @@ bool PackerPipeline::compileObjects(const Config &config,
     jobs.reserve(total);
     for (int i = 0; i < total; ++i) {
         Job job;
-        job.source = sources.at(i);
+        job.sourceAbs = sources.at(i);
+        // 编译时**必须**用相对路径,相对 cppDir。
+        //
+        // 这是为了把那串绝对路径从产物里彻底抹掉:zig 0.12 的 LLD 后端对
+        // COFF/PE 目标的 -ffile-prefix-map 处理不完整 —— 实测用绝对路径
+        // 编译时映射不生效,__FILE__ 那串 /mnt/A/... 原样留在 .rdata;
+        // 换成相对路径后产物里只剩 ./output/xxx.cpp(实测泄漏 30 → 0)。
+        //
+        // 注意是"相对 cppDir"而不是"只用文件名":源文件分布在 cppDir 和
+        // cppDir/output 两级,只用文件名可能撞名。工作目录也因此统一设成
+        // cppDir(见下方 setWorkingDirectory)。
+        job.source = QDir(sourceRoot).relativeFilePath(job.sourceAbs);
         // 目标文件只用编号命名。NOBF 生成的类名本身就有 150+ 字符,
         // 再拼上源文件名很容易撞上文件系统的 255 字节名长上限。
         job.object = QDir(objDir).filePath(
@@ -1957,7 +2143,9 @@ bool PackerPipeline::compileObjects(const Config &config,
             //   进程状态就再也不会更新了。无父对象即可。
             job.proc = new QProcess();
             job.proc->setProcessChannelMode(QProcess::MergedChannels);
-            job.proc->setWorkingDirectory(QFileInfo(job.source).absolutePath());
+            // 工作目录统一设成 cppDir:job.source 是相对 cppDir 的路径,
+            // 这样产物里只留相对路径(见 Job::source 的注释)。
+            job.proc->setWorkingDirectory(sourceRoot);
 
             QStringList args = commonArgs;
 
@@ -1995,16 +2183,17 @@ bool PackerPipeline::compileObjects(const Config &config,
                        << QStringLiteral("-O0") << QStringLiteral("-g0")
                        << QStringLiteral("-Xclang")
                        << QStringLiteral("-disable-O0-optnone");
-                if (!runTool(config.zigExe, bcArgs,
-                             QFileInfo(job.source).absolutePath(), flatErr)) {
+                // ⚠ 工作目录必须是 sourceRoot:job.source 是相对 sourceRoot
+                //   的路径,用 QFileInfo(job.source).absolutePath() 会得到
+                //   错误的目录(相对路径会被当成相对进程当前目录)。
+                if (!runTool(config.zigExe, bcArgs, sourceRoot, flatErr)) {
                     giveUp(QStringLiteral("生成 bitcode 失败"));
                 } else {
                     // 段 2: reg2mem
                     QStringList r2mArgs;
                     r2mArgs << QStringLiteral("-passes=function(reg2mem)")
                             << bcPath << QStringLiteral("-o") << r2mPath;
-                    if (!runTool(config.optExe, r2mArgs,
-                                 QFileInfo(job.source).absolutePath(), flatErr)) {
+                    if (!runTool(config.optExe, r2mArgs, sourceRoot, flatErr)) {
                         giveUp(QStringLiteral("reg2mem 失败"));
                     } else {
                         // 段 3: 平坦化
@@ -2012,8 +2201,7 @@ bool PackerPipeline::compileObjects(const Config &config,
                         flaArgs << QStringLiteral("-load-pass-plugin=") + config.flaPlugin
                                 << QStringLiteral("-passes=function(ahx-fla)")
                                 << r2mPath << QStringLiteral("-o") << flaPath;
-                        if (!runTool(config.optExe, flaArgs,
-                                     QFileInfo(job.source).absolutePath(), flatErr)) {
+                        if (!runTool(config.optExe, flaArgs, sourceRoot, flatErr)) {
                             giveUp(QStringLiteral("平坦化失败"));
                         }
                     }

@@ -140,8 +140,25 @@ QString archiveSuffixForCurrentPlatform() {
 
 // ─────────────────────────── 便携版 C++ 工具链(zig) ───────────────────────────
 
-/// 索引不可达(限流 / 断网)时的兜底版本,该版本已确认可用
-const char *kZigFallbackVersion = "0.16.0";
+/// 受支持的 zig 版本。**必须是 0.12**。
+///
+/// <h3>为什么钉死而不是取最新</h3>
+///
+/// zig 内嵌的 LLVM 版本决定了它产出的 bitcode 格式,而控制流平坦化
+/// 用的是独立的 LLVM 17 `opt`:
+///
+///     zig 0.12 → LLVM 17 → bitcode 格式 17 → opt-17 能读
+///     zig 0.16 → LLVM 21 → bitcode 格式 21 → opt-17 报
+///         Unknown attribute kind (102) (Producer: 'LLVM21.1.0'
+///                                        Reader: 'LLVM 17.0.6')
+///
+/// 这条约束无法靠"读最新版"来满足 —— 之前就是取了 index.json 里的
+/// 最新版,结果拿到的 0.16 让平坦化静默降级成普通编译,用户只看到
+/// 一行"跳过",完全不知道防护没生效。
+///
+/// 交叉编译能力不受影响:0.12 同样自带 mingw 与 glibc 的 sysroot,
+/// 照样能出 x64-windows.dll / x64-linux.so。
+const char *kZigSupportedVersion = "0.12.0";
 
 // 可用的镜像站列表(按响应速度排序)
 struct ZigMirror {
@@ -184,11 +201,31 @@ QString zigTarballUrlForVersion(const QString &version, int mirrorIndex = 0) {
     
     // 根据镜像索引选择下载源
     const ZigMirror &mirror = kZigMirrors[mirrorIndex];
-    
-    // 注意:zig 文件名格式是 zig-{arch}-{os}-{version}.{suffix}
-    // 例如: zig-x86_64-linux-0.16.0.tar.xz (架构在前,不是 zig-linux-x86_64)
-    return QString("%1/%2/zig-%3-%4.%5")
-        .arg(QString::fromLatin1(mirror.baseUrl), version, key, version, suffix);
+
+    // ⚠ zig 分发包的命名规则**随版本变过**,不能用一种格式套所有版本:
+    //
+    //   ≤ 0.14.x :  zig-{os}-{arch}-{ver}.{suffix}
+    //               例 zig-linux-x86_64-0.12.0.tar.xz   ← OS 在前
+    //   ≥ 0.15.x :  zig-{arch}-{os}-{ver}.{suffix}
+    //               例 zig-x86_64-linux-0.16.0.tar.xz   ← 架构在前
+    //
+    // 我们固定用 0.12.0(LLVM 17,见 kZigSupportedVersion),所以必须走
+    // 旧格式。之前只按新格式拼,0.12 的 URL 全是 404 ——
+    // 现象是"版本固定生效了但永远下不下来",很容易误判成镜像挂了。
+    const int major = version.section(QLatin1Char('.'), 0, 0).toInt();
+    const int minor = version.section(QLatin1Char('.'), 1, 1).toInt();
+    const bool archFirst = (major > 0) || (minor >= 15);
+
+    const QString fileName =
+            archFirst
+                    ? QStringLiteral("zig-%1-%2.%3").arg(key, version, suffix)
+                    : QStringLiteral("zig-%1-%2-%3.%4")
+                              .arg(key.section(QLatin1Char('-'), 1),   // os
+                                   key.section(QLatin1Char('-'), 0, 0), // arch
+                                   version, suffix);
+
+    return QStringLiteral("%1/%2/%3")
+            .arg(QString::fromLatin1(mirror.baseUrl), version, fileName);
 }
 
 /// 便携版 C++ 工具链压缩包的扩展名
@@ -335,6 +372,57 @@ QString RuntimeBootstrap::zigCompilerWrapper(const QString &root, bool cxx) {
 
 QString RuntimeBootstrap::zigWin32JniMdPath(const QString &root) {
     return QDir(zigRootForRoot(root)).filePath(QStringLiteral("jni/win32/jni_md.h"));
+}
+
+/**
+ * 已安装的 zig 是否就是受支持的那个版本。
+ *
+ * <p>为什么非要校验:就绪判定原先只看文件是否存在,于是装过一次 0.16
+ * 就永远认为是"已就绪",再也不会换成 0.12 —— 而 0.16 的 LLVM 21 产出
+ * 的 bitcode 交给 opt-17 会直接报 {@code Unknown attribute kind}。
+ * 结果是平坦化静默降级成普通编译,防护形同虚设,用户却只看到一行"跳过"。</p>
+ *
+ * <p>{@code zig version} 的输出就是一行版本号(如 {@code 0.12.0}),
+ * 这里只比较前两段 —— zig 对补丁号不敏感,而 0.12.x 都基于 LLVM 17,
+ * 对 bitcode 格式而言是等价的,不该因为补丁号不同就重下 44MB。</p>
+ */
+bool RuntimeBootstrap::zigVersionMatches(const QString &zigExe,
+                                         const QString &expected,
+                                         QString *reasonOut) {
+    QProcess proc;
+    proc.setProgram(zigExe);
+    proc.setArguments({ QStringLiteral("version") });
+    proc.setProcessChannelMode(QProcess::MergedChannels);
+    proc.start();
+    if (!proc.waitForStarted(10000)) {
+        if (reasonOut) {
+            *reasonOut = QStringLiteral("无法执行 zig 版本查询:%1").arg(proc.errorString());
+        }
+        return false;
+    }
+    if (!proc.waitForFinished(15000)) {
+        proc.kill();
+        proc.waitForFinished(2000);
+        if (reasonOut) {
+            *reasonOut = QStringLiteral("zig 版本查询超时");
+        }
+        return false;
+    }
+
+    const QString out = QString::fromUtf8(proc.readAll()).trimmed();
+    auto majorMinor = [](const QString &v) {
+        const QStringList parts = v.split(QLatin1Char('.'));
+        return parts.size() >= 2 ? parts.mid(0, 2).join(QLatin1Char('.')) : v;
+    };
+
+    const bool ok = majorMinor(out) == majorMinor(expected);
+    if (!ok && reasonOut) {
+        *reasonOut = QStringLiteral("已装 %1,需要 %2 —— LLVM 版本必须与 opt 一致,"
+                                    "否则控制流平坦化无法工作")
+                             .arg(out.isEmpty() ? QStringLiteral("未知") : out,
+                                  expected);
+    }
+    return ok;
 }
 
 bool RuntimeBootstrap::probeJava(const QString &javaExecutable, QString *versionOut, QString *errorOut) {
@@ -713,12 +801,20 @@ bool RuntimeBootstrap::ensureCppToolchain() {
 
     if (QFileInfo::exists(zigExe) && QFileInfo::exists(ccWrapper) &&
         QFileInfo::exists(cxxWrapper)) {
-        m_cppCompiler = ccWrapper;
-        m_cppCompilerXX = cxxWrapper;
-        appendLog(QString("[工具链] C++ 工具链已就绪: %1").arg(zigRootForRoot(m_root)));
-        appendLog(QString("[工具链]   CC  = %1").arg(m_cppCompiler));
-        appendLog(QString("[工具链]   CXX = %1").arg(m_cppCompilerXX));
-        return true;
+        QString mismatch;
+        if (zigVersionMatches(zigExe, QString::fromLatin1(kZigSupportedVersion),
+                               &mismatch)) {
+            m_cppCompiler = ccWrapper;
+            m_cppCompilerXX = cxxWrapper;
+            appendLog(QString("[工具链] C++ 工具链已就绪: %1")
+                              .arg(zigRootForRoot(m_root)));
+            appendLog(QString("[工具链]   CC  = %1").arg(m_cppCompiler));
+            appendLog(QString("[工具链]   CXX = %1").arg(m_cppCompilerXX));
+            return true;
+        }
+        // 版本不符:必须重装。留着旧版本会一直静默降级平坦化,
+        // 而用户从日志里只看得到"已就绪",完全无从察觉。
+        appendLog(QString("[工具链] 版本不符,将重新安装: %1").arg(mismatch));
     }
 
     appendLog(QStringLiteral("[工具链] 未检测到便携版 C++ 编译器,询问用户是否安装"));
@@ -836,27 +932,35 @@ bool RuntimeBootstrap::installPortableCppToolchain() {
     const ZigMirror &mirror = kZigMirrors[selectedMirror];
     appendLog(QString("[工具链] 选择下载源: %1").arg(QString::fromUtf8(mirror.name)));
 
-    // 查询最新版本号;索引不可达就退回固定版本
-    QString version = QString::fromLatin1(kZigFallbackVersion);
-    QByteArray body;
-    QString indexError;
-    
-    appendLog(QString("[工具链] 查询最新版本: %1").arg(QString::fromLatin1(mirror.indexUrl)));
-    if (blockingHttpGet(QUrl(QString::fromLatin1(mirror.indexUrl)),
-                        QByteArrayLiteral("application/json"),
-                        &body,
-                        &indexError)) {
-        const QJsonObject root = QJsonDocument::fromJson(body).object();
-        const QString latest = root.value(QStringLiteral("version")).toString();
-        if (!latest.isEmpty()) {
-            version = latest;
-            appendLog(QString("[工具链] 最新版本: %1").arg(version));
+    // 版本**固定**为受支持的那个,不再去 index.json 查"最新"。
+    //
+    // 查最新版曾经是合理的(总能拿到最新工具链),但控制流平坦化引入
+    // 了硬性版本约束:zig 的 LLVM 版本必须与 opt 一致,否则 bitcode
+    // 读不了。所以这里直接取固定版本 —— index.json 仍然用来确认
+    // 该版本可下载(避免 404),但不采用它返回的 version。
+    const QString version = QString::fromLatin1(kZigSupportedVersion);
+
+    // 检查固定版本是否仍然可下载;索引不可达也继续尝试直连下载,
+    // 因为镜像的 index 挂了不代表文件下不了。
+    {
+        QByteArray body;
+        QString indexError;
+        if (blockingHttpGet(QUrl(QString::fromLatin1(mirror.indexUrl)),
+                            QByteArrayLiteral("application/json"),
+                            &body,
+                            &indexError)) {
+            const QJsonObject root = QJsonDocument::fromJson(body).object();
+            if (!root.contains(version)) {
+                appendLog(QString("[工具链] 警告: 镜像索引中未列出 zig %1,"
+                                  "仍尝试下载(镜像可能只列了部分版本)")
+                                  .arg(version));
+            } else {
+                appendLog(QString("[工具链] 目标版本 zig %1 可下载").arg(version));
+            }
         } else {
-            appendLog(QString("[工具链] 索引无版本号,使用内置版本 %1").arg(version));
+            appendLog(QString("[工具链] 读取版本索引失败(%1),直接尝试下载 %2")
+                              .arg(indexError, version));
         }
-    } else {
-        appendLog(QString("[工具链] 读取版本索引失败: %1").arg(indexError));
-        appendLog(QString("[工具链] 改用内置版本: %1").arg(version));
     }
 
     const QUrl url(zigTarballUrlForVersion(version, selectedMirror));

@@ -92,6 +92,15 @@ public:
     static QString zigCompilerWrapper(const QString &root, bool cxx);
     /// Windows 交叉编译所需的 jni_md.h 在工具链内的相对路径
     static QString zigWin32JniMdPath(const QString &root);
+
+    /// 已安装的 zig 版本是否与受支持版本一致(只比主.次版本号)。
+    ///
+    /// <p>必须校验:就绪判定原先只看文件存在性,装了 0.16 就永远不换,
+    /// 而 0.16 的 LLVM 21 bitcode 给 opt-17 会直接报错,平坦化静默降级。</p>
+    ///
+    /// @param reasonOut 不一致时写入原因(调用方负责记日志)
+    static bool zigVersionMatches(const QString &zigExe, const QString &expected,
+                                  QString *reasonOut = nullptr);
     /// 供其它模块复用的 Java 可执行文件名
     static QString javaExecutableName();
 

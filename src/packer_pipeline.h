@@ -241,6 +241,7 @@ private:
     bool compileObjects(const Config &config, const QStringList &sources,
                         const QStringList &commonArgs, const QString &objDir,
                         const QString &label, bool flatten,
+                        const QString &sourceRoot,
                         QStringList &objects, QString &errorMessage);
 
     bool stepPatchLoader(const Config &config, const QString &nativeDir,
