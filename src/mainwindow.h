@@ -143,6 +143,7 @@ private:
     QDateTimeEdit *editTimeLimit;   // 到期日期(界面只显示 yy-MM-dd)
     QCheckBox *chkVMProtect;        // VM 保护
     QCheckBox *chkAntiDecompile;    // 反编译器对抗
+    QPushButton *btnAntiDecompileCfg;   // 「具体项…」—— 打开 28 个 pass 的选择框
     QCheckBox *chkCopyright;        // 启动时展示加壳版权提示
 
     // 对类的处理方式(二选一)

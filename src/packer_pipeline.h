@@ -116,6 +116,9 @@ public:
         //   · 之后 —— NOBF 已经跑完,畸形签名不会影响它的字节码翻译
         //   · 之前 —— 业务类还是明文,加密成 p.dat 就再也改不了了
         bool enableAntiDecompile = false;
+        /// 具体启用哪些 nullfuscator pass(见 AntiDecompileOptions)。
+        /// 为空时用默认集合(零开销那一组)。
+        QStringList antiDecompilePasses;
         /// nullfuscator-*.jar
         QString antiDecompileJar;
         /// 配置文件(anti-decompile.hocon)的落地路径

@@ -42,12 +42,16 @@ set(SOURCES
     src/class_scanner.cpp
     src/verify_module.cpp
     src/packer_pipeline.cpp
+    src/antidecompile_options.cpp
+    src/antidecompile_dialog.cpp
     src/pack_progress_dialog.cpp
     ${MINIZIP_SOURCES}
 )
 
 set(HEADERS
     src/mainwindow.h
+    src/antidecompile_options.h
+    src/antidecompile_dialog.h
     src/obfuscator_controller.h
     src/downloader.h
     src/download_dialog.h

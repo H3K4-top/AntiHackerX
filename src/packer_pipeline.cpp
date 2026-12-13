@@ -1,5 +1,6 @@
 #include "packer_pipeline.h"
 
+#include "antidecompile_options.h"
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -75,60 +76,6 @@ const char *const kDarwinJniMd =
         "typedef signed char jbyte;\n"
         "\n"
         "#endif\n";
-
-/** nullfuscator 的配置内容(反编译器对抗专用)。
- *
- *  内嵌一份是为了发布版能直接用 —— 用户机器上不会有 tools/ 目录。
- *  磁盘上的 tools/anti-decompile.hocon 优先(开发时改完立即生效)。
- *
- *  ⚠ 这份内容必须和 AntiHackerXVerify/tools/anti-decompile.hocon 保持一致。
- *  两者的差异只在 defaults.exempt —— 这里不带主类,由 stepAntiDecompile
- *  在运行时把主类名拼进去。 */
-const char *const kAntiDecompileHocon =
-        "# ---- 反编译器对抗 ----\n"
-        "# level 3 = 类 + 字段 + 方法 全加\n"
-        "antiDecompiler { enabled: true, level: 3 }\n"
-        "\n"
-        "# badSignatures        : 往辅助类里塞非法泛型签名\n"
-        "# badRealClassSignatures: 连真实业务类的签名一起污染\n"
-        "# 两个都要开才有效 —— 只开前者时 JADX 一条错都不报。\n"
-        "antiDeobf { enabled: true, level: 3, badSignatures: true,"
-        " badRealClassSignatures: true }\n"
-        "\n"
-        "# 追加合法的零长度未知属性\n"
-        "fileCrasher { enabled: true }\n"
-        "\n"
-        "# stripSignatures 必须 false —— 否则刚写进去的垃圾签名会被洗掉\n"
-        "sourceStrip { enabled: true, stripLineNumbers: true,"
-        " stripLocalVars: true, stripSignatures: false }\n"
-        "\n"
-        "# 改名交给上游 jar-obfuscator,这里再改一次会和它的 mapping 冲突\n"
-        "classRenamer  { enabled: false }\n"
-        "methodRenamer { enabled: false }\n"
-        "fieldRenamer  { enabled: false }\n"
-        "resourceRenamer { enabled: false }\n"
-        "\n"
-        "# 有运行时开销的一律关掉\n"
-        "stringEncryption { enabled: false }\n"
-        "flatten          { enabled: false }\n"
-        "numberEncryption { enabled: false }\n"
-        "referenceHiding  { enabled: false }\n"
-        "fieldIndirection { enabled: false }\n"
-        "crossClassDispersion { enabled: false }\n"
-        "semanticCore     { enabled: false }\n"
-        "semanticFabric   { enabled: false }\n"
-        "antiDebug        { enabled: false }\n"
-        "\n"
-        "budgets {\n"
-        "  jarGrowthAllowanceBytes: 524288\n"
-        "  classGrowthAllowance: 64\n"
-        "  methodGrowthAllowance: 512\n"
-        "  instructionGrowthAllowance: 8192\n"
-        "  maxJarGrowthPercent: 200\n"
-        "  maxClassGrowthPercent: 0\n"
-        "  maxMethodGrowthPercent: 500\n"
-        "  maxInstructionGrowthPercent: 500\n"
-        "}\n";
 
 /** 把内嵌资源释放成磁盘上的文件 */
 bool releaseResource(const QString &resourcePath, const QString &targetPath,
@@ -2403,47 +2350,16 @@ bool PackerPipeline::stepAntiDecompile(const Config &config,
 
     // ---- 配置文件 ----
     //
-    // 优先用磁盘上那份(开发时改完立刻生效);没有就从内嵌资源释放一份。
-    // 与 AhxInject/AhxPacker 的做法一致。
-    QString cfgPath = config.antiDecompileConfig;
-    if (cfgPath.isEmpty() || !QFileInfo::exists(cfgPath)) {
-        cfgPath = QDir(QFileInfo(jarPath).absolutePath())
-                          .filePath(QStringLiteral("anti-decompile.hocon"));
-        if (!writeFile(cfgPath, QString::fromUtf8(kAntiDecompileHocon), errorMessage)) {
-            return false;
-        }
+    // 配置内容由用户选的 pass 集合现场生成(见 AntiDecompileOptions)。
+    // 不再依赖磁盘上的 hocon —— 那份文件现在只是开发期的参考/调试用,
+    // 真正生效的是这里拼出来的内容,这样才能把界面上的勾选传递下来。
+    const QString cfgPath = QFileInfo(jarPath).absolutePath()
+            + QStringLiteral("/anti-decompile.hocon");
+    QStringList passes = config.antiDecompilePasses;
+    if (passes.isEmpty()) {
+        passes = AntiDecompileOptions::defaultSelection();
     }
-
-    // ---- 把主类追加进排除表 ----
-    //
-    // 主类在明文区(MANIFEST 的 Main-Class 直接指向它),一旦类文件被
-    // 畸形签名污染就是**启动即崩** —— UnsupportedClassVersionError 或
-    // ClassFormatError,而且报错信息完全看不出是被我们自己搞坏的。
-    //
-    // 它的名字随用户项目变,所以只能在这里动态拼接。
-    QString cfg = QString::fromUtf8(kAntiDecompileHocon);
-    QStringList exempts;
-    exempts << QStringLiteral("class{^top/h3k4/}");
-    if (!mainClass.trimmed().isEmpty()) {
-        // 内部名:点换斜杠。正则里的元字符极少出现在包名里,但仍转义。
-        QString inner = mainClass.trimmed();
-        inner.replace(QLatin1Char('.'), QLatin1Char('/'));
-        QString escaped;
-        for (const QChar c : inner) {
-            if (QStringLiteral(".^$|()[]{}*+?\\").contains(c)) {
-                escaped += QLatin1Char('\\');
-            }
-            escaped += c;
-        }
-        exempts << QStringLiteral("class{^%1$}").arg(escaped);
-    }
-    QStringList quoted;
-    for (const QString &e : exempts) {
-        quoted << QStringLiteral("    \"%1\"").arg(e);
-    }
-    cfg = QStringLiteral("defaults {\n  exempt = [\n%1\n  ]\n}\n\n")
-                  .arg(quoted.join(QStringLiteral(",\n")))
-          + cfg;
+    const QString cfg = AntiDecompileOptions::buildHocon(passes, mainClass);
     if (!writeFile(cfgPath, cfg, errorMessage)) {
         return false;
     }

@@ -1,4 +1,6 @@
 #include "mainwindow.h"
+#include "antidecompile_dialog.h"
+#include "antidecompile_options.h"
 #include "app_logger.h"
 #include "runtime_bootstrap.h"
 #include "pack_progress_dialog.h"
@@ -1043,6 +1045,19 @@ QGroupBox *MainWindow::createPaperPluginGroup(QWidget *parent) {
             "   getGenericSuperclass() 这类泛型反射,会失效。");
     chkAntiDecompile->setChecked(false);
 
+    // 「具体项…」按钮:28 个 pass 太多,不塞进主界面,单独开一个分组对话框。
+    btnAntiDecompileCfg = new QPushButton(QStringLiteral("具体项…"), protectGroup);
+    btnAntiDecompileCfg->setToolTip("选择具体启用哪些 pass(共 28 项,按开销分组)");
+    btnAntiDecompileCfg->setEnabled(false);
+    connect(chkAntiDecompile, &QCheckBox::toggled, btnAntiDecompileCfg,
+            &QPushButton::setEnabled);
+    connect(btnAntiDecompileCfg, &QPushButton::clicked, this, [this] {
+        AntiDecompileDialog dlg(AntiDecompileDialog::loadSaved(), this);
+        if (dlg.exec() == QDialog::Accepted) {
+            AntiDecompileDialog::save(dlg.selected());
+        }
+    });
+
     chkCopyright = new QCheckBox("版权弹窗", protectGroup);
     chkCopyright->setToolTip(
             "启动时展示加壳程序的版权与许可证信息。\n"
@@ -1056,6 +1071,16 @@ QGroupBox *MainWindow::createPaperPluginGroup(QWidget *parent) {
     protectLayout->addWidget(chkAntiVmRun, 1, 0);
     protectLayout->addWidget(chkVMProtect, 1, 1);
     protectLayout->addWidget(chkAntiDecompile, 1, 2);
+
+    // 「具体项…」放在反编译器对抗那一格右侧
+    {
+        auto *cell = new QWidget(protectGroup);
+        auto *cellLayout = new QHBoxLayout(cell);
+        cellLayout->setContentsMargins(0, 0, 0, 0);
+        cellLayout->addWidget(btnAntiDecompileCfg);
+        cellLayout->addStretch();
+        protectLayout->addWidget(cell, 2, 2);
+    }
     protectLayout->addWidget(chkCopyright, 2, 0);
     protectLayout->addWidget(chkTimeLimit, 3, 0);
     protectLayout->addWidget(editTimeLimit, 3, 1, 1, 2);
@@ -1703,6 +1728,11 @@ bool MainWindow::buildPipelineConfig(PackerPipeline::Config &config,
     // 依赖 opt + 插件,缺失时流水线会自己跳过并打日志 —— 不会让打包失败。
     config.enableFlattening = chkVMProtect && chkVMProtect->isChecked();
     config.enableAntiDecompile = chkAntiDecompile && chkAntiDecompile->isChecked();
+    // 具体选哪些 pass:用户没点过「具体项…」就回退到默认(零开销那一组全开)。
+    config.antiDecompilePasses = AntiDecompileDialog::loadSaved();
+    if (config.antiDecompilePasses.isEmpty()) {
+        config.antiDecompilePasses = AntiDecompileOptions::defaultSelection();
+    }
 
     // Minecraft 插件 / 模组必须给平台 API,否则验证模块编不过
     config.extraClassPath = extraClassPath;

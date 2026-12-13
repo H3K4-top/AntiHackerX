@@ -79,6 +79,18 @@ QString Layout::templateText(const QString &inputJarName) {
       << ";   源码基本不可读。JVM **不读**这些属性,所以运行时零开销。\n"
       << ";   需 libs/nullfuscator-0.2.6.jar,缺失时自动跳过。\n"
       << "antiDecompile=false\n"
+      << "; 具体启用哪些 nullfuscator pass(逗号分隔)。留空 = 零开销那一组。\n"
+      << ";   零开销(可全开): antiDecompiler antiDeobf fileCrasher\n"
+      << ";               sourceStrip recordMetadata releaseHardening\n"
+      << ";   低开销: numberEncryption mangledJump flowSwitch\n"
+      << ";               safeControlFlow integerReturn\n"
+      << ";   中开销: stringEncryption flatten exceptionReturn\n"
+      << ";   高开销: semanticCore semanticFabric referenceHiding\n"
+      << ";               fieldIndirection fieldPacking crossClassDispersion\n"
+      << ";               methodRelocation methodExtraction\n"
+      << ";   对抗工具: antiDebug antiAI\n"
+      << ";   例:antiDecompilePasses=antiDecompiler,antiDeobf,fileCrasher,flatten\n"
+      << "antiDecompilePasses=\n"
       << "; 时间炸弹:到期后**拒绝启动**(不删任何文件)。\n"
       << "; 格式 yyyy-MM-dd HH:mm / yyyy-MM-dd / yy-MM-dd HH:mm / yy-MM-dd;\n"
       << ";   精确到时分;只写日期时算到当天 23:59:59。留空 = 不限制。\n"
@@ -270,6 +282,26 @@ bool load(const QString &configPath, const QString &inputJar,
     // 反编译器对抗(第 9.5 步)。缺 jar 时流水线自己跳过。
     config.enableAntiDecompile =
             boolean(kGroupProtection, "antiDecompile", false);
+    // 具体 pass 列表;留空时流水线回退到默认(零开销那一组)。
+    //
+    // 注意:QSettings 的 INI 后端把含逗号的值当作字符串列表存盘,
+    // 这时候 toString() 只会返回第一项(后面的全丢)。所以先试
+    // toStringList();它只对"真列表"生效,普通字符串会退化为单元素。
+    {
+        const QString key = QString::fromLatin1(kGroupProtection)
+                + QStringLiteral("/antiDecompilePasses");
+        QStringList ps;
+        const QStringList rawList = ini.value(key).toStringList();
+        for (const QString &chunk : rawList) {
+            for (const QString &p : chunk.split(QLatin1Char(','))) {
+                const QString t = p.trimmed();
+                if (!t.isEmpty()) {
+                    ps << t;
+                }
+            }
+        }
+        config.antiDecompilePasses = ps;
+    }
     config.verifyOptions.showCopyright =
             boolean(kGroupProtection, "showCopyright", true);
     // 时间炸弹。支持 yyyy-MM-dd、yy-MM-dd 以及它们后面加 HH:mm。
