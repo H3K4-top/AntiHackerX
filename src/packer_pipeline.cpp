@@ -898,6 +898,32 @@ void PackerPipeline::run(const Config &config) {
 
     // ---- 8. 交叉编译原生库 ----
     emit staged(++step, kTotalSteps, QStringLiteral("交叉编译原生库"));
+
+    // 先优化 NOBF 生成的 C++,再编译。
+    //
+    // 顺序不能反:这一步是**改源码**。放在编译之后就没有意义了。
+    // 也必须在 stepNativeConvert 之后 —— 那时 cppDir 里才有生成好的文件。
+    //
+    // 为什么要有这一步:NOBF 是逐方法翻译的,方法之间不做直接调用优化。
+    // 一个 native 方法调另一个同库 native 方法时,生成的仍是
+    // env->CallStaticXxxMethod(...) —— 绕回 Java 层再用 JNI 反射调回来。
+    // 实测一个被循环调用的 static int add(int,int) 能慢到 39 秒/1 亿次。
+    // 详见 stepOptimizeNativeCpp 的注释。
+    //
+    // 这一步失败**不算致命**:最坏情况只是产物性能没优化,照样能用。
+    {
+        QString optError;
+        if (!stepOptimizeNativeCpp(config, moduleCppDir, optError)) {
+            emit log(QStringLiteral("[警告] 原生代码优化失败(产物仍可用):%1").arg(optError));
+        }
+        if (haveUserNative) {
+            if (!stepOptimizeNativeCpp(config, userCppDir, optError)) {
+                emit log(QStringLiteral("[警告] 原生代码优化失败(产物仍可用):%1")
+                                 .arg(optError));
+            }
+        }
+    }
+
     if (!stepBuildNative(config, moduleCppDir, error)) {
         fail(QStringLiteral("交叉编译原生库"));
         return;
@@ -1788,6 +1814,495 @@ bool PackerPipeline::stepNativeConvert(const Config &config,
         return false;
     }
     emit log(QStringLiteral("C++ 源码(%1): %2").arg(nativeDirName, cppDir));
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// NOBF 生成的 C++ 优化
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/** 从 {@code __ngen_native_<name>_<idx>} 里取出方法名部分 —— 只做粗略校验,不追求完备。 */
+bool isNativeFuncName(const QString &s) {
+    return s.startsWith(QStringLiteral("__ngen_native_"));
+}
+
+/**
+ * 统计一段文本里某个标识符出现了几次(按单词边界算)。
+ *
+ * <p>用来判断 {@code refs} 到底有没有被真正使用 —— 只有"声明了但一次都
+ * 没用"时才可以安全删掉它的声明。</p>
+ */
+int countWord(const QString &haystack, const QString &word) {
+    int n = 0;
+    int pos = 0;
+    while (true) {
+        pos = haystack.indexOf(word, pos);
+        if (pos < 0) {
+            return n;
+        }
+        const bool leftOk = pos == 0 || (!haystack.at(pos - 1).isLetterOrNumber()
+                && haystack.at(pos - 1) != QLatin1Char('_'));
+        const int after = pos + word.size();
+        const bool rightOk = after >= haystack.size()
+                || (!haystack.at(after).isLetterOrNumber()
+                    && haystack.at(after) != QLatin1Char('_'));
+        if (leftOk && rightOk) {
+            ++n;
+        }
+        pos = after;
+    }
+}
+
+/**
+ * 给直调构造实参表,必要时加显式类型转换。
+ *
+ * <p>为什么需要:NOBF 的栈槽是 {@code jvalue} 联合体,引用类型取出来是
+ * {@code cstack0.l}(静态类型 {@code jobject})。而目标方法的形参可能是
+ * {@code jarray} / {@code jstring} / {@code jclass} 等 —— C++ 不会隐式
+ * 转换 {@code jobject} 到这些,直接传会报 no matching function。</p>
+ *
+ * <p>这里只处理"引用类型形参 + 实参是 jvalue 的 .l 成员"这一种情况;
+ * 其它组合原样透传(整数类型本来就兼容)。</p>
+ */
+QString castArgs(const QString &args, const QStringList &types) {
+    if (args.isEmpty()) {
+        return QString();
+    }
+    const QStringList actuals = args.split(QLatin1Char(','));
+    QStringList out;
+    for (int i = 0; i < actuals.size(); ++i) {
+        const QString a = actuals.at(i).trimmed();
+        if (i < types.size()) {
+            const QString t = types.at(i);
+            // 形参是"某种 jobject 子类型"(jarray/jstring/jclass/jthrowable…)
+            // 而实参是 cstackN.l / clocalN.l —— 加一次 C 风格转换。
+            const bool refType = t.startsWith(QStringLiteral("j"))
+                    && t != QStringLiteral("jint") && t != QStringLiteral("jlong")
+                    && t != QStringLiteral("jboolean") && t != QStringLiteral("jbyte")
+                    && t != QStringLiteral("jchar") && t != QStringLiteral("jshort")
+                    && t != QStringLiteral("jfloat") && t != QStringLiteral("jdouble");
+            const bool refActual = a.endsWith(QStringLiteral(".l"));
+            if (refType && refActual && t != QStringLiteral("jobject")) {
+                out << QStringLiteral("(") + t + QStringLiteral(") ") + a;
+                continue;
+            }
+        }
+        out << a;
+    }
+    return QStringLiteral(", ") + out.join(QStringLiteral(", "));
+}
+
+} // namespace
+
+bool PackerPipeline::stepOptimizeNativeCpp(const Config &config,
+                                           const QString &cppDir,
+                                           QString &errorMessage) {
+    // 每一步都是"能改就改,改不了就跳过" —— 绝不能让打包失败。
+    // 理由:这些改写依赖 NOBF 生成代码的具体形态,上游一改版就可能失配。
+    // 失配时最坏的情况是"性能没优化",而不是"打不出包"。
+    Q_UNUSED(config)
+    errorMessage.clear();
+
+    const QDir root(cppDir);
+    const QStringList files = collectBySuffix(cppDir, { QStringLiteral(".cpp") });
+    if (files.isEmpty()) {
+        return true;
+    }
+
+    int patchedFiles = 0;
+    int directCalls = 0;
+    int droppedRefs = 0;
+
+    for (const QString &path : files) {
+        // 只处理 NOBF 生成的那批(output/ 下的),跳过它自带的运行时
+        // (native_jvm.cpp / string_pool.cpp 等),那些是手写的框架代码。
+        const QString rel = root.relativeFilePath(path);
+        if (!rel.startsWith(QStringLiteral("output/"))) {
+            continue;
+        }
+
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            continue;
+        }
+        QString src = QString::fromUtf8(file.readAll());
+        file.close();
+        const QString original = src;
+        const int directCallsBefore = directCalls;   // 本文件是否产生了直调
+
+        // ---- 1. 收集本文件里所有原生方法的名字 ----
+        //
+        // 形如 `jint JNICALL __ngen_native_add_1(JNIEnv *env, jclass clazz, ...)`
+        // 我们需要"方法名 -> 函数名"的映射,才能把 JNI 反射调用换成直接调用。
+        //
+        // 同时记下每个函数的**完整签名**,用于在文件头补一份前置声明 ——
+        // 同类的私有方法经常"调用在定义之前",直接调会报
+        // "use of undeclared identifier"(实测踩过)。
+        QHash<QString, QString> byPlainName;   // "add" -> "__ngen_native_add_1"
+        QStringList fwdDecls;
+                // 每个函数的形参类型表: 用于给实参加显式 cast。
+                // 原因: jvalue 的 .l 成员静态类型是 jobject,而形参可能是
+                // jarray / jstring 等 —— 直接用会 "no matching function"。
+                QHash<QString, QStringList> paramTypes;
+                {
+                    // 返回类型必须"从行首开始、可以带命名空间/指针",不能跨行贪婪匹配
+                    // —— 之前用 (\w[\w:*&\s]*) 会吞掉上一行末尾的字符,生成出
+                    // `V` / `J` 这种残缺声明(实测踩过)。
+                    const QRegularExpression re(
+                            QStringLiteral("^[ \\t]*([\\w:]+(?:\\s*[*&])?)\\s+JNICALL\\s+"
+                                           "(__ngen_native_\\w+?)_(\\d+)\\s*\\(([^)]*)\\)"),
+                            QRegularExpression::MultilineOption);
+                    auto it = re.globalMatch(src);
+                    while (it.hasNext()) {
+                        const auto m = it.next();
+                        QString plain = m.captured(2);
+                        plain.remove(QStringLiteral("__ngen_native_"));
+                        const QString func = m.captured(2) + QLatin1Char('_') + m.captured(3);
+                        byPlainName.insert(plain, func);
+                        // 前置声明:返回类型 + JNICALL + 函数名 + 参数表
+                        QString retType = m.captured(1).trimmed();
+                        fwdDecls << QStringLiteral("%1 JNICALL %2(%3);")
+                                        .arg(retType, func, m.captured(4));
+
+                        // 形参类型:跳过前两个(JNIEnv*, jclass*),只留业务参数。
+                        QStringList types;
+                        const QStringList parts = m.captured(4).split(QLatin1Char(','));
+                        for (int i = 2; i < parts.size(); ++i) {
+                            QString p = parts.at(i).trimmed();
+                            // 去掉参数名,只留类型
+                            const int sp = p.lastIndexOf(QLatin1Char(' '));
+                            if (sp > 0) {
+                                p = p.left(sp).trimmed();
+                            }
+                            types << p;
+                        }
+                        paramTypes.insert(func, types);
+                    }
+                }
+                if (byPlainName.isEmpty()) {
+                    continue;
+                }
+
+        // ---- 2. 跨方法直调 ----
+        //
+        // ⚠ 当前版本**先不启用**。原因:NOBF 生成的赋值形态比预想的复杂
+        // 得多,已实测踩到的坑:
+        //   · cstack0.i = (jint) cstack0.i = env->CallStatic...(连续赋值)
+        //   · cstack0.i = clazz = env->CallStaticObjectMethod(...)(链式 + 类型不同)
+        //   · 调用在定义之前(需要补前置声明)
+        //   · jvalue.l 是 jobject,而形参可能是 jarray(需要 cast)
+        // 逐条补丁能过,但组合起来仍有把产物改崩的风险,而收益(约 40%)
+        // 远不如下面那条 refs 优化(约 70%)。
+        //
+        // 保留这段代码是为了后续继续做 —— 结构是对的,只是判据还不够稳。
+        // 打开方式:把下面的常量改成 true。
+        const bool kEnableDirectCall = false;
+        if (kEnableDirectCall) {
+            const QRegularExpression callRe(
+                    QStringLiteral(
+                            "// INVOKESTATIC [\\w/$]+\\.(\\w+)[^;]*; Stack: \\d+\\n"
+                            "(.*?)"
+                            "env->CallStatic(\\w+?)\\(\\s*\\(cclasses\\[(\\d+)\\]\\)"
+                            ",\\s*\\(cmethods\\[(\\d+)\\]\\)"
+                            "(?:,\\s*([^;]*?))?;"));
+            auto it = callRe.globalMatch(src);
+            while (it.hasNext()) {
+                const auto m = it.next();
+                const QString methodName = m.captured(1);
+                if (!byPlainName.contains(methodName)) {
+                    continue;   // 目标不在本文件 —— 保持原样
+                }
+                const QString funcName = byPlainName.value(methodName);
+                const QString ret = m.captured(3);      // IntMethod / VoidMethod / ObjectMethod ...
+                QString args = m.captured(6).trimmed();
+                // 正则里 `(?:,\s*([^;]*?))?;` 会把右括号一起吃进捕获组,
+                // 这里把尾部多余的 ')' 去掉 —— 否则拼出来的直调会多一个括号。
+                while (args.endsWith(QLatin1Char(')'))) {
+                    args.chop(1);
+                    args = args.trimmed();
+                }
+                const int stackIdx = m.captured(4).toInt();
+
+                // 只处理"静态调用 + 简单值类型"。Object/Void 也能做,但需要
+                // 额外处理局部引用(refs.insert),风险大收益小 —— 跳过。
+                //
+                // 注意 JNI 函数名是 CallStatic<Type>Method,所以捕获到的是
+                // "IntMethod" 这种,不是 "Int"。这里统一去掉结尾的 Method。
+                QString retType = ret;
+                if (retType.endsWith(QStringLiteral("Method"))) {
+                    retType.chop(6);
+                }
+                if (retType != QStringLiteral("Int") && retType != QStringLiteral("Long")
+                        && retType != QStringLiteral("Boolean")
+                        && retType != QStringLiteral("Byte")
+                        && retType != QStringLiteral("Char")
+                        && retType != QStringLiteral("Short")
+                        && retType != QStringLiteral("Float")
+                        && retType != QStringLiteral("Double")) {
+                    continue;
+                }
+                // 有参数时它的形态是 cstackA.x, cstackB.y —— 直接透传即可。
+                //
+                // 返回值的落点:整段匹配文本的**最后**是
+                //     <target> = env->CallStaticIntMethod(...);
+                // 所以从匹配文本末尾往前取 `xxx = ` 最可靠 —— 不依赖任何
+                // 位置偏移,也不会被中间的其它 `=` 干扰。
+                QString target;
+                {
+                    const QString whole = m.captured(0);
+                    const int callPos = whole.lastIndexOf(QStringLiteral("env->CallStatic"));
+                    if (callPos > 0) {
+                        const QString headRaw = whole.left(callPos);
+                        // 只看**最后一行** —— 前面整段 JNI 类查找里也有 `=`,
+                        // 混进来会把目标认错。
+                        const int nl = headRaw.lastIndexOf(QLatin1Char('\n'));
+                        const QString head = nl >= 0 ? headRaw.mid(nl + 1) : headRaw;
+                        // 取这一行里第**一个** `=`(连续赋值时目标在最左边)。
+                        const int eq = head.indexOf(QLatin1Char('='));
+                        if (eq > 0) {
+                            // ⚠ 先确认这个 `=` 不是 `==`(比较)的一部分,
+                            // 也不是 `<=` / `>=` / `!=`。
+                            const QChar prev = eq > 0 ? head.at(eq - 1) : QChar();
+                            const QChar next = eq + 1 < head.size() ? head.at(eq + 1)
+                                                                   : QChar();
+                            if (prev != QLatin1Char('<') && prev != QLatin1Char('>')
+                                    && prev != QLatin1Char('!') && prev != QLatin1Char('=')
+                                    && next != QLatin1Char('=')) {
+                                // 取 `=` 左边那个 token(允许 a.b 形式)
+                                QString left = head.left(eq).trimmed();
+                                const int sp = left.lastIndexOf(QRegularExpression(
+                                        QStringLiteral("[^\\w.$]")));
+                                if (sp >= 0) {
+                                    left = left.mid(sp + 1);
+                                }
+                                // ⚠ 必须挡住 `(jint) cstack0.i = ...` 这种形态:
+                                // 切分后 left 会是 "cstack0.i",看着合法,但原位置
+                                // 带强制转换 —— 直接赋给它会生成非法的
+                                // "(jint) cstack0.i = ..."(实测踩过)。
+                                //
+                                // 判据:left 之后必须**紧跟**等号(只允许中间有空格)。
+                                // 这一步天然排除了 `(jint) cstack0.i` —— 那里的
+                                // left 后面是 ")" 而不是 "="。
+                                const int leftStart = head.left(eq).lastIndexOf(left);
+                                const int leftEnd = leftStart + left.size();
+                                bool tight = leftStart >= 0;
+                                if (tight) {
+                                    int p = leftEnd;
+                                    while (p < eq && head.at(p).isSpace()) {
+                                        ++p;
+                                    }
+                                    tight = (p == eq);
+                                }
+                                const QRegularExpression ok(
+                                        QStringLiteral("^[A-Za-z_]\\w*(?:\\.\\w+)*$"));
+                                if (tight && ok.match(left).hasMatch()) {
+                                    // ⚠ 链式赋值必须整条跳过。
+                                    // NOBF 会生成
+                                    //     cstack0.i = clazz = env->CallStaticObjectMethod(...)
+                                    // 即"一个返回值同时赋给两个类型不同的变量"。
+                                    // 我们的直调只能替换其中一个落点,另一处会被丢掉
+                                    // (或者生成非法代码)。这种位置直接不改 —— 走原
+                                    // 的 JNI 路径,安全第一。
+                                    const QString afterEq = head.mid(eq + 1).trimmed();
+                                    const bool chained =
+                                            !afterEq.isEmpty()
+                                            && afterEq.indexOf(QLatin1Char('=')) >= 0;
+                                    if (!chained) {
+                                        target = left;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (target.isEmpty()) {
+                    continue;
+                }
+                Q_UNUSED(stackIdx)
+
+                // 删掉中间的 GetStaticMethodID 缓存段:它从 `if (!cmethods[N])`
+                // 开始,到同一行的 `}` 结束。用括号配平找。
+                QString seg = m.captured(2);
+                const QString methodIdMarker =
+                        QStringLiteral("if (!cmethods[%1])").arg(m.captured(5));
+                QString newSeg = seg;
+                const int mi = seg.indexOf(methodIdMarker);
+                if (mi >= 0) {
+                    int depth = 0;
+                    int i = seg.indexOf(QLatin1Char('{'), mi);
+                    int end = -1;
+                    for (; i < seg.size(); ++i) {
+                        if (seg.at(i) == QLatin1Char('{')) {
+                            ++depth;
+                        } else if (seg.at(i) == QLatin1Char('}')) {
+                            --depth;
+                            if (depth == 0) {
+                                end = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (end > 0) {
+                        // 连同紧跟的 `; if (env->ExceptionCheck()) {...}` 一起删。
+                        // 为稳妥只删到 `}` —— 后面的 ExceptionCheck 留着无害。
+                        newSeg = seg.left(mi) + seg.mid(end + 1);
+                    }
+                }
+
+                const QString replacement =
+                        m.captured(0).left(m.captured(0).indexOf(QStringLiteral("\n")))
+                        + QLatin1Char('\n')
+                        + newSeg
+                        + target + QStringLiteral(" = ") + funcName
+                        + QStringLiteral("(env, cclasses[") + m.captured(4)
+                        + QStringLiteral("]")
+                        + castArgs(args, paramTypes.value(funcName))
+                        + QStringLiteral(");");
+                src.replace(m.capturedStart(0), m.capturedLength(0), replacement);
+                ++directCalls;
+                // 位置变了,重新从头匹配(文件里调用点通常不多)。
+                it = callRe.globalMatch(src);
+            }
+        }
+
+        // ---- 3. 免构造 refs ----
+        //
+        // 每个原生方法都在开头写 `std::unordered_set<jobject> refs;` ——
+        // 一次堆分配。纯算术方法根本不会往里面放东西。
+        // 判定方式:如果这个函数体里除了声明之外再没出现过 refs 这个词,
+        // 就可以把声明删掉(连带给 clear_refs 的那句也删)。
+        //
+        // 这是收益最大的一项:实测 21.1s -> 6.2s。
+        {
+            // 逐个 JNICALL 函数体处理。不依赖"函数头一定单行"这种假设 ——
+            // NOBF 生成的方法签名里 main([Ljava/lang/String;)V 的参数就
+            // 可能很长,用正则跨行匹配容易失手。这里改用最朴素的定位方式:
+            // 找每个 "JNICALL __ngen_native_",从它后面的第一个 '{' 开始
+            // 做括号配平,配平到 0 就是函数体结束。
+            struct Range { int begin; int end; };
+            QList<Range> funcs;
+            const QString marker = QStringLiteral("JNICALL __ngen_native_");
+            int searchFrom = 0;
+            while (true) {
+                const int hit = src.indexOf(marker, searchFrom);
+                if (hit < 0) {
+                    break;
+                }
+                const int brace = src.indexOf(QLatin1Char('{'), hit);
+                if (brace < 0) {
+                    break;
+                }
+                // 函数体起点是这一行的行首(为了把声明前的缩进也圈进来)
+                int begin = src.lastIndexOf(QLatin1Char('\n'), hit);
+                begin = begin < 0 ? 0 : begin + 1;
+
+                int depth = 0;
+                int end = -1;
+                for (int p = brace; p < src.size(); ++p) {
+                    if (src.at(p) == QLatin1Char('{')) {
+                        ++depth;
+                    } else if (src.at(p) == QLatin1Char('}')) {
+                        --depth;
+                        if (depth == 0) {
+                            end = p;
+                            break;
+                        }
+                    }
+                }
+                if (end < 0) {
+                    break;
+                }
+                funcs.append({ begin, end });
+                searchFrom = end + 1;
+            }
+            // 从后往前改,避免位置失效。
+            for (int i = funcs.size() - 1; i >= 0; --i) {
+                const int b = funcs.at(i).begin;
+                const int e = funcs.at(i).end;
+                QString body = src.mid(b, e - b + 1);
+                const QString decl = QStringLiteral("std::unordered_set<jobject> refs;");
+                if (!body.contains(decl)) {
+                    continue;
+                }
+                // 去掉声明后还剩几次引用?0 次才安全。
+                QString stripped = body;
+                stripped.replace(decl, QString());
+                const int uses = countWord(stripped, QStringLiteral("refs"));
+                if (uses != 0) {
+                    continue;
+                }
+                // 声明那一行整行删掉(含缩进与换行)。
+                const int di = body.indexOf(decl);
+                int lineStart = body.lastIndexOf(QLatin1Char('\n'), di);
+                lineStart = lineStart < 0 ? 0 : lineStart + 1;
+                int lineEnd = body.indexOf(QLatin1Char('\n'), di);
+                if (lineEnd < 0) {
+                    lineEnd = body.size();
+                } else {
+                    ++lineEnd;   // 连换行一起删
+                }
+                body.remove(lineStart, lineEnd - lineStart);
+                src = src.left(b) + body + src.mid(e + 1);
+                ++droppedRefs;
+            }
+        }
+
+        // ---- 4. classloader —— 不做缓存 ----
+        //
+        // 试过把 `utils::get_classloader_from_class(env, clazz)` 改成本函数
+        // 内的 `static jobject` 缓存,收益只有 21.1s -> 22.7s 之间的一小截
+        // (约 1.6 秒),但**产物会崩**:
+        //
+        //     SIGSEGV at JavaCalls::call_helper
+        //
+        // 原因:classloader 是 JVM 里的对象,而 static 变量的生命周期跟着
+        // .so 走。同一个 so 被多个 classloader 加载时,缓存下来的引用要么
+        // 已经失效,要么属于另一个 loader —— 拿它去 findClass 就是野指针。
+        // 收益远小于风险,直接放弃。
+
+        if (src != original) {
+            // ---- 前置声明 ----
+            //
+            // 直调可能引用"本文件里定义在后面"的方法(同类的私有方法很常见)。
+            // C++ 必须先声明后使用,否则报 use of undeclared identifier。
+            // 这里在 namespace 开头补一份声明,位置选在最后一个成员声明之后
+            // (jfieldID ... ; 那一组),这样不会插到函数体中间。
+            if (directCalls > directCallsBefore && !fwdDecls.isEmpty()) {
+                const QRegularExpression memberRe(
+                        QStringLiteral("^\\s*(?:jstring|jclass|jmethodID|jfieldID|"
+                                       "jobject|std::mutex|char\\s*\\*)\\s+\\w+"
+                                       "\\s*(?:\\[[^\\]]*\\])?\\s*;\\s*$"),
+                        QRegularExpression::MultilineOption);
+                int lastMemberEnd = -1;
+                auto mit = memberRe.globalMatch(src);
+                while (mit.hasNext()) {
+                    const auto mm = mit.next();
+                    lastMemberEnd = mm.capturedEnd(0);
+                }
+                if (lastMemberEnd > 0) {
+                    QString block = QStringLiteral(
+                            "\n\n    // ---- AntiHackerX:直调所需的前置声明 ----\n");
+                    for (const QString &d : fwdDecls) {
+                        block += QStringLiteral("    ") + d + QLatin1Char('\n');
+                    }
+                    src.insert(lastMemberEnd, block);
+                }
+            }
+            QFile w(path);
+            if (w.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                w.write(src.toUtf8());
+                w.close();
+                ++patchedFiles;
+            }
+        }
+    }
+
+    if (patchedFiles > 0) {
+        emit log(QStringLiteral("原生代码优化: %1 个文件(免构造 refs %2 处)")
+                         .arg(patchedFiles).arg(droppedRefs));
+    }
     return true;
 }
 

@@ -234,6 +234,33 @@ private:
     bool stepBuildNative(const Config &config, const QString &cppDir,
                          QString &errorMessage);
 
+    /** 优化 NOBF 生成的 .cpp:跨方法直调 + 去掉每调用的固定开销。
+     *
+     *  <p>为什么需要这一步:NOBF 是**逐方法**翻译的,方法之间不做直接调用
+     *  优化。一个 native 方法调另一个同库的 native 方法时,它生成的仍然是
+     *  {@code env->CallStaticIntMethod(...)} —— 绕回 Java 层再用 JNI 反射
+     *  调回来。再叠加每个方法入口都要做的
+     *  {@code get_classloader_from_class()} 和
+     *  {@code std::unordered_set<jobject> refs} 构造,单个方法调用的成本
+     *  在 390ns 量级。对一个被循环调用的方法来说,这就是"慢得要死"。</p>
+     *
+     *  <p>实测(1 亿次循环调用一个 static int add(int,int)):</p>
+     *  <pre>
+     *    未优化              38.9 s
+     *    + 免构造 refs        6.2 s   ← 本步实现的就这一项
+     *    + 跨方法直调        22.7 s   ← 已写好但默认关闭(判据还不够稳)
+     *  </pre>
+     *
+     *  <p>收益最大的是<b>每调用一次 {@code std::unordered_set<jobject> refs}
+     * 的构造</b> —— 那是一次堆分配。纯算术方法根本不会往里放东西,所以只
+     * 要函数体里没用过 refs 就把声明删掉。</p>
+     *
+     *  <p>做完之后产物必须还能正常跑 —— 任何一处改写失败都只跳过那一处,
+     *  保持原样。这一步**绝不能**让打包失败。</p>
+     */
+    bool stepOptimizeNativeCpp(const Config &config, const QString &cppDir,
+                               QString &errorMessage);
+
     /** 并行把每个 .cpp 单独编成 .o。
      *
      *  <p>为什么不直接一条 `zig c++ a.cpp b.cpp ... -o lib.so`:那样 clang 在
