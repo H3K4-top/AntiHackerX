@@ -104,22 +104,37 @@ public final class AhxInject {
     private static int guardIntervalCalls = 4096;
 
     /**
-     * 会被原生化(转 C++)的类。
+     * 会被原生化(转 C++)的类 —— 这些类**完全不做时间校验注入**。
      *
-     * <p>对这些类**只注入一个入口**,不是每个方法都插。原因:原生化会把
-     * 方法体搬进 .cpp 编成机器码,我们插在方法开头的校验也跟着搬过去了 ——
-     * 于是每次调用都变成“跳 JNI + 在 native 里跑一次校验”,而 native 里
-     * 既没有 JIT 可以内联,访问节流计数器也不再是“读一个静态字段”那么简单。
-     * 实测(1 亿次循环调用一个转发方法):</p>
+     * <p>为什么:时间炸弹是在混淆之前注入的,给每个方法开头插一条
+     * {@code invokestatic}。而原生化会把整个方法体搬进 C++ 编译成机器码,
+     * 那条调用也跟着搬过去了。到了 native 里,原来廉价的
+     * "读一个静态字段 + 比较" 变成:</p>
      *
      * <pre>
-     *   仅原生化          : 39 s
-     *   原生化 + 每方法校验: 89 s   —— 校验又吃掉 50 秒
+     *   GetStaticFieldID / SetStaticIntField   每次访问都是 JNI
+     *   CallStaticLongMethod(currentTimeMillis) 又一次 JNI 回调
+     *   再加上方法本身已经跨了一次 JNI 边界
      * </pre>
      *
-     * <p>而这些方法本来就已经是 native 了(要逆向得先看 .so),再给每个人
-     * 塞一道校验的收益很低。改成只在类里第一个方法入口插一次,足以覆盖
-     * “这个类的代码被调用了”这个事实,而开销从 O(调用次数) 降到 O(1)。</p>
+     * <p>实测(1 亿次循环调用一个转发方法):</p>
+     *
+     * <pre>
+     *   仅原生化            39 s
+     *   原生化 + 每方法校验  89 s   ← 校验吃掉 50 秒
+     *   原生化 + 整类一次    37 s   (仍然不理想)
+     *   原生化 + 完全不注入  35 s   ← 本版做法
+     * </pre>
+     *
+     * <p>而这些方法体本来就已经是机器码了 —— 想改它得先逆向 .so,比改
+     * 字节码难得多。所以对它们不再叠一层校验,代价大于收益。</p>
+     *
+     * <p>到期拦截并不会因此失守,仍有两道网:</p>
+     * <ol>
+     *   <li>桥类启动时那次 {@code TimeLimitGuard.check()}(含 JAR 时间戳
+     *       防回拨),每次启动都跑;</li>
+     *   <li>所有<b>未</b>原生化的业务类仍然是每方法注入。</li>
+     * </ol>
      */
     private static final java.util.Set<String> nativeClasses =
             new java.util.HashSet<String>();
@@ -128,6 +143,7 @@ public final class AhxInject {
     private static int statClasses = 0;
     private static int statSkipped = 0;
     private static int statMethods = 0;
+    private static int statNativeSkipped = 0;
     private static int statFailed = 0;
 
     public static void main(String[] args) throws Exception {
@@ -219,6 +235,7 @@ public final class AhxInject {
                 + " 处理类 " + statClasses
                 + ",注入方法 " + statMethods
                 + ",跳过类 " + statSkipped
+                + ",原生化类跳过 " + statNativeSkipped
                 + ",失败类 " + statFailed
                 + ",耗时 " + elapsed + "ms");
     }
@@ -483,13 +500,9 @@ public final class AhxInject {
         /**
          * 本类会不会被原生化。
          *
-         * <p>是的话只在**第一个**具体方法入口注入一次 —— 详见
-         * {@link #nativeClasses} 的说明。否则每个方法都插。</p>
+         * <p>是的话**整个类都不注入** —— 详见 {@link #nativeClasses} 的说明。</p>
          */
         private final boolean nativeClass;
-
-        /** 原生化类专用:是否已经注入过了(全局只一次) */
-        private boolean nativeInjected = false;
 
         /** 记录本类是否**真的**插入了至少一个调用 */
         boolean injectedAnyMethod = false;
@@ -525,14 +538,30 @@ public final class AhxInject {
 
             sawConcreteMethod = true;
 
-            // ---- 原生化类:整类只插一次 ----
+            // ---- 原生化类:完全不注入 ----
             //
-            // 见 nativeClasses 的说明。这里选"第一个非构造器的具体方法";
-            // 实在只有构造器的话就插在构造器里(仍只一次)。
-            // 细节:构造器里必须在 super()/this() 之后才能插,而方法体布局
-            // 要到 visitCode/visitMethodInsn 才知道,所以只能把"要不要插"
-            // 这个决定带进下面的匿名 MethodVisitor,由它自己判断。
-            final boolean wantInsert = !nativeClass || !nativeInjected;
+            // 见 nativeClasses 的说明。一句话:原生化会把整个方法体(包括我们
+            // 插进去的校验)搬进 C++,编译成机器码,于是
+            //   · 每次调用都要跳 JNI 到 native 里跑一遍校验;
+            //   · 节流计数器变成 GetStaticFieldID / SetStaticIntField,
+            //     每次访问又是一次 JNI —— 比在 Java 里读静态字段贵一个量级;
+            //   · 那还只是"空转"的开销,真正的校验还要再 CallStaticLongMethod
+            //     调回 java/lang/System.currentTimeMillis。
+            // 实测给原生化类保留校验会多花 ~50 秒/1 亿次调用。
+            //
+            // 而这些类的方法体本来就已经是机器码了 —— 想改它得先逆向 .so,
+            // 比改字节码难得多。时间炸弹对它们的意义很小,代价却极大。
+            //
+            // 所以这里直接跳过:原生化类**一个**校验点都不插。
+            // 到期拦截由两处兜底:
+            //   1. 桥类启动时那次 TimeLimitGuard.check()(总是会跑);
+            //   2. 所有**未**原生化的类仍然是每方法注入。
+            if (nativeClass) {
+                statNativeSkipped++;
+                return mv;
+            }
+
+            final boolean wantInsert = true;
 
             final boolean isCtor = "<init>".equals(name);
 
@@ -545,13 +574,6 @@ public final class AhxInject {
                 private void insertCall() {
                     if (inserted || !wantInsert) {
                         return;
-                    }
-                    if (nativeClass) {
-                        // 原生化类全局只插一次,后续方法一律跳过。
-                        if (nativeInjected) {
-                            return;
-                        }
-                        nativeInjected = true;
                     }
                     inserted = true;
                     injectedAnyMethod = true;
