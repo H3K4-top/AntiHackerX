@@ -67,6 +67,10 @@ QString Layout::templateText(const QString &inputJarName) {
       << "antiAgent=false          ; 反 Agent\n"
       << "antiVirtualMachine=false ; 禁止在虚拟机中运行\n"
       << "antiTamper=false         ; 反篡改(对非类文件做 ECDSA 签名)\n"
+      << "; 控制流平坦化:把原生化后的 C++ 转成 LLVM bitcode,经 opt 插件\n"
+      << ";   把每个方法的控制流打散成状态机再编译。需 libs/llvm17/opt 与\n"
+      << ";   libs/AhxFlattening.so,缺失时自动跳过。含 invoke/landingpad 的函数会跳过。\n"
+      << "flattening=false\n"
       << "; 时间炸弹:到期后**拒绝启动**(不删任何文件)。\n"
       << "; 格式 yyyy-MM-dd HH:mm / yyyy-MM-dd / yy-MM-dd HH:mm / yy-MM-dd;\n"
       << ";   精确到时分;只写日期时算到当天 23:59:59。留空 = 不限制。\n"
@@ -218,6 +222,8 @@ bool load(const QString &configPath, const QString &inputJar,
     config.verifyOptions.antiAgent = boolean(kGroupProtection, "antiAgent", false);
     config.verifyOptions.antiVirtualMachine =
             boolean(kGroupProtection, "antiVirtualMachine", false);
+    // 控制流平坦化(IR 层)。依赖 opt + 插件,缺失时流水线自己跳过。
+    config.enableFlattening = boolean(kGroupProtection, "flattening", false);
     config.verifyOptions.antiTamper =
             boolean(kGroupProtection, "antiTamper", false);
     config.verifyOptions.showCopyright =

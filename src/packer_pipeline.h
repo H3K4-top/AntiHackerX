@@ -87,6 +87,14 @@ public:
         QString ahxInjectSrc;        // AhxInject.java(把时间校验注入到每个业务类)
         QString asmJar;              // ASM 9.x(AhxInject 的唯一依赖)
 
+        // ---- 控制流平坦化(IR 层, 走独立 opt 插件) ----
+        //
+        // 需要三件东西同时具备才生效, 缺任何一件就**自动跳过**(只打日志),
+        // 不会让打包失败 —— 因为老用户机器上通常没有这些。
+        QString optExe;              // LLVM 17 的 opt(必须与 zig 内嵌的 LLVM 同版)
+        QString flaPlugin;           // AhxFlattening.so
+        bool enableFlattening = false;  // 「VM 保护」勾选时置 true
+
         // 防护配置
         VerifyModule::Options verifyOptions;
 
@@ -227,11 +235,13 @@ private:
      *
      *  @param commonArgs 不含 -c / 输入 / 输出的公共参数
      *  @param objects    产出:编好的 .o 路径(顺序不保证)
+     *  @param flatten    是否先转 bitcode 再做控制流平坦化。
+     *                    单个文件失败时自动退回普通编译,不影响整体。
      */
     bool compileObjects(const Config &config, const QStringList &sources,
                         const QStringList &commonArgs, const QString &objDir,
-                        const QString &label, QStringList &objects,
-                        QString &errorMessage);
+                        const QString &label, bool flatten,
+                        QStringList &objects, QString &errorMessage);
 
     bool stepPatchLoader(const Config &config, const QString &nativeDir,
                          QString &errorMessage);

@@ -684,7 +684,10 @@ void MainWindow::onStartObfuscation() {
                   "做 ECDSA-P256 签名校验,被修改后插件拒绝加载。");
     }
     if (chkVMProtect && chkVMProtect->isChecked()) {
-        appendLog("[提示] 「VM 保护」尚未实现,本次忽略。");
+        appendLog("[提示] 「控制流平坦化」已开启:原生化后会先把 C++ 转成 LLVM "
+                  "bitcode,经 opt 插件打散控制流后再编译。\n"
+                  "       需要 libs/llvm17/opt 与 libs/AhxFlattening.so;"
+                  "缺失时会自动跳过(不影响出包)。");
     }
     const QStringList hideClasses = selectedHideClasses();
     if (!hideClasses.isEmpty()) {
@@ -985,8 +988,17 @@ QGroupBox *MainWindow::createPaperPluginGroup(QWidget *parent) {
     chkAntiVmRun = new QCheckBox("反虚拟机运行", protectGroup);
     chkAntiVmRun->setToolTip("检测虚拟机 / 沙箱环境,拒绝在其中运行");
 
-    chkVMProtect = new QCheckBox("VM 保护", protectGroup);
-    chkVMProtect->setToolTip("把关键方法转换为自定义虚拟机字节码后执行");
+    chkVMProtect = new QCheckBox("控制流平坦化", protectGroup);
+    chkVMProtect->setToolTip(
+            "把原生化后的 C++ 先转成 LLVM bitcode,用 opt 插件把每个方法的\n"
+            "控制流打散成状态机(switch 分发 + 编码后的块编号),再编译。\n"
+            "反编译出来是一堆等价的 case,很难还原出原始分支关系。\n\n"
+            "构建代价:每个源文件多两次外部进程调用(bitcode + opt),\n"
+            "原生化耗时大约翻倍。\n\n"
+            "需要 libs/llvm17/opt 和 libs/AhxFlattening.so;\n"
+            "缺失时自动跳过,不影响出包。\n\n"
+            "注意:含异常处理(invoke/landingpad)的函数会被跳过 ——\n"
+            "改造异常表风险太高。");
 
     chkTimeLimit = new QCheckBox("时间炸弹", protectGroup);
     chkTimeLimit->setToolTip(
@@ -1656,6 +1668,13 @@ bool MainWindow::buildPipelineConfig(PackerPipeline::Config &config,
     // 「要隐藏的类」→ 这些类会被 NOBF 转成本地代码。
     // 表里给的是原始类名,流水线会在改名映射里把它们翻成混淆后的名字。
     config.hideClasses = selectedHideClasses();
+
+    // 「VM 保护」→ 控制流平坦化(IR 层)。
+    //
+    // 这个复选框以前是纯装饰(只打一行"尚未实现"),现在接上了真实实现:
+    // NOBF 生成的 C++ 先转 bitcode,经 opt 插件做平坦化,再编译成原生库。
+    // 依赖 opt + 插件,缺失时流水线会自己跳过并打日志 —— 不会让打包失败。
+    config.enableFlattening = chkVMProtect && chkVMProtect->isChecked();
 
     // Minecraft 插件 / 模组必须给平台 API,否则验证模块编不过
     config.extraClassPath = extraClassPath;

@@ -401,6 +401,94 @@ QString randomNativeName() {
     return s;
 }
 
+/**
+ * 平坦化工具链自检。
+ *
+ * <p>用 zig 编一个极小文件成 bitcode,再让 opt 读一次。目的**只有一个**:
+ * 尽早发现 zig 与 opt 的 LLVM 版本不匹配。</p>
+ *
+ * <p>为什么必须有这一步:LLVM 的 bitcode 是"向下不兼容"的。zig 0.16 内嵌
+ * LLVM 21,它产出的 bitcode 里会带 18+ 才有的属性;LLVM 17 的 opt 读到
+ * 就直接报</p>
+ *
+ * <pre>
+ *   error: Unknown attribute kind (102)
+ *   (Producer: 'LLVM21.1.0' Reader: 'LLVM 17.0.6')
+ * </pre>
+ *
+ * <p>实测踩过:如果不在开工前检查,这个错误会在几百个源文件里各刷一遍,
+ * 用户看到满屏报错却不知道根因是"zig 版本太高"。</p>
+ *
+ * @return true 表示链路可用
+ */
+bool probeFlatteningToolchain(const PackerPipeline::Config &config,
+                              const QString &workDir, QString &errorMessage,
+                              const QString &commonArgsProbe = QString()) {
+    QDir().mkpath(workDir);
+    const QString src = QDir(workDir).filePath(QStringLiteral("probe.cpp"));
+    const QString bc = QDir(workDir).filePath(QStringLiteral("probe.bc"));
+    const QString out = QDir(workDir).filePath(QStringLiteral("probe.out.bc"));
+
+    {
+        QFile f(src);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            errorMessage = QStringLiteral("无法写自检文件");
+            return false;
+        }
+        // 故意写一点"有结构"的代码:单纯的算术函数在 LLVM 21 下产出的
+        // bitcode 里不会有新增属性,自检会假通过(实测踩过)。
+        // 用 C++ 标准库容器能逼出异常处理、模板实例化和较新的属性记录,
+        // 与 NOBF 生成代码的特征更接近。
+        f.write("#include <vector>\n"
+                "#include <string>\n"
+                "#include <map>\n"
+                "extern \"C\" int ahx_probe(int x) {\n"
+                "  std::vector<int> v; v.push_back(x);\n"
+                "  std::map<std::string,int> m; m[\"k\"] = x;\n"
+                "  int s = 0; for (int i : v) s += i;\n"
+                "  for (auto &kv : m) s += kv.second;\n"
+                "  return s;\n"
+                "}\n");
+    }
+
+    auto run = [&](const QString &program, const QStringList &args, QString &err) {
+        QProcess p;
+        p.setWorkingDirectory(workDir);
+        p.setProcessChannelMode(QProcess::MergedChannels);
+        p.start(program, args);
+        if (!p.waitForStarted(15000) || !p.waitForFinished(120000)) {
+            err = QStringLiteral("启动/执行失败:%1").arg(program);
+            return false;
+        }
+        if (p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) {
+            err = QString::fromLocal8Bit(p.readAll()).trimmed();
+            return false;
+        }
+        return true;
+    };
+
+    QString err;
+    if (!run(config.zigExe,
+             { QStringLiteral("c++"), QStringLiteral("-c"), src,
+               QStringLiteral("-o"), bc, QStringLiteral("-emit-llvm"),
+               QStringLiteral("-O0"), QStringLiteral("-g0"),
+               QStringLiteral("-Xclang"), QStringLiteral("-disable-O0-optnone") },
+             err)) {
+        errorMessage = QStringLiteral("zig 生成 bitcode 失败:%1").arg(err);
+        return false;
+    }
+
+    if (!run(config.optExe,
+             { QStringLiteral("-passes=function(reg2mem)"), bc,
+               QStringLiteral("-o"), out },
+             err)) {
+        // 这里最典型的就是 "Unknown attribute kind (N) (Producer: 'LLVMxx')"
+        errorMessage = err;
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -446,6 +534,25 @@ PackerPipeline::Config PackerPipeline::defaultConfig() {
         projectRoot + "/libs/asm-9.6.jar",
         QDir::homePath() + "/.m2/repository/org/ow2/asm/asm/9.6/asm-9.6.jar",
         QDir::homePath() + "/.m2/repository/org/ow2/asm/asm/9.8/asm-9.8.jar",
+    });
+
+    // 控制流平坦化用的两件东西。两者都是可选的:找不到就跳过这一步。
+    //
+    // 为什么是独立的 opt 而不是直接给 zig 挂插件:zig 是静态链接 + stripped,
+    // 导出的 LLVM 动态符号是 0 个,任何 pass plugin 都加载不了
+    // (error: 'Dynamic loading not supported')。官方 opt 导出了 2.6 万个
+    // llvm:: 符号, -load-pass-plugin 才正常工作。
+    //
+    // 版本约束(硬):opt 内嵌的 LLVM 必须和 zig 能读的 bitcode 版本一致。
+    // zig 0.12 内嵌 LLVM 17,所以这里找 17。
+    config.optExe = firstExisting({
+        appDir + "/libs/llvm17/opt",
+        appDir + "/libs/opt",
+        projectRoot + "/libs/llvm17/opt",
+    });
+    config.flaPlugin = firstExisting({
+        appDir + "/libs/AhxFlattening.so",
+        projectRoot + "/libs/AhxFlattening.so",
     });
 
     return config;
@@ -1668,6 +1775,46 @@ bool PackerPipeline::stepBuildNative(const Config &config,
 
     const QString jniInclude = config.javaHome + QStringLiteral("/include");
 
+    // ---- 是否启用控制流平坦化 ----
+    //
+    // 三件东西必须同时具备:开关打开 + opt 存在 + 插件存在。
+    // 缺哪件都只是"跳过混淆",**不能**让打包失败 —— 老用户机器上通常
+    // 没有 opt/插件,他们照样要能出包。
+    //
+    // ⚠ 版本必须匹配。实测:zig 0.16 内嵌 LLVM 21,而 OLLVM 生态最新只到
+    //   LLVM 17,21 产出的 bitcode 里会带新增属性,17 的 opt 直接报
+    //       error: Unknown attribute kind (102)
+    //       (Producer: 'LLVM21.1.0' Reader: 'LLVM 17.0.6')
+    //   所以打包器必须配 zig 0.12(LLVM 17)。这里先做一次自检,不匹配就
+    //   明确提示用户,而不是等几百个文件逐个失败刷屏。
+    bool flatteningEnabled = config.enableFlattening;
+    if (flatteningEnabled) {
+        if (config.optExe.isEmpty() || !QFileInfo::exists(config.optExe)) {
+            emit log(QStringLiteral("[平坦化] 未找到 LLVM opt,跳过(需要 libs/llvm17/opt)"));
+            flatteningEnabled = false;
+        } else if (config.flaPlugin.isEmpty() || !QFileInfo::exists(config.flaPlugin)) {
+            emit log(QStringLiteral("[平坦化] 未找到插件,跳过(需要 libs/AhxFlattening.so)"));
+            flatteningEnabled = false;
+        } else {
+            // 自检:用 zig 编一个极小文件转 bitcode,让 opt 读一次。
+            // 只花几十毫秒,却能避免"跑了一半才炸"的体验。
+            QString probeErr;
+            if (!probeFlatteningToolchain(config, QDir(cppDir).filePath(
+                                                  QStringLiteral(".ahx-probe")),
+                                          probeErr)) {
+                emit log(QStringLiteral("[平坦化] 工具链版本不匹配,跳过:%1")
+                                 .arg(probeErr));
+                emit log(QStringLiteral("[平坦化] 需要 zig 0.12(LLVM 17)"
+                                        "+ opt 17,当前 zig 版本过高"));
+                flatteningEnabled = false;
+            } else {
+                emit log(QStringLiteral("[平坦化] 已启用:每个源文件先转 bitcode 再混淆"));
+                emit log(QStringLiteral("[平坦化]   opt  = %1").arg(config.optExe));
+                emit log(QStringLiteral("[平坦化]   插件 = %1").arg(config.flaPlugin));
+            }
+        }
+    }
+
     struct TargetSpec {
         const char *triple;
         QString output;
@@ -1710,7 +1857,8 @@ bool PackerPipeline::stepBuildNative(const Config &config,
                 QStringLiteral("_obj_") + QString::fromLatin1(spec.triple).section(QLatin1Char('-'), 0, 0)
                 + QStringLiteral("_") + (windows ? QStringLiteral("win") : QStringLiteral("nix")));
         QStringList objects;
-        if (!compileObjects(config, sources, common, objDir, label, objects, errorMessage)) {
+        if (!compileObjects(config, sources, common, objDir, label,
+                            flatteningEnabled, objects, errorMessage)) {
             return false;
         }
 
@@ -1742,6 +1890,7 @@ bool PackerPipeline::compileObjects(const Config &config,
                                     const QStringList &commonArgs,
                                     const QString &objDir,
                                     const QString &label,
+                                    bool flatten,
                                     QStringList &objects,
                                     QString &errorMessage) {
     QDir().mkpath(objDir);
@@ -1811,7 +1960,76 @@ bool PackerPipeline::compileObjects(const Config &config,
             job.proc->setWorkingDirectory(QFileInfo(job.source).absolutePath());
 
             QStringList args = commonArgs;
-            args << QStringLiteral("-c") << job.source << QStringLiteral("-o") << job.object;
+
+            // ---- 开启平坦化时:先转 bitcode,再经 opt 混淆,最后编译 ----
+            //
+            // 为什么拆成多段而不是 zig 一步到位：
+            //   · zig 挂不了 pass 插件(静态链接、0 个导出符号)
+            //   · 所以必须落成 .bc,交给独立的 opt 跑插件
+            //   · 且必须带 -Xclang -disable-O0-optnone:不加的话 clang 会给
+            //     函数打上 optnone 属性,reg2mem 直接静默不生效,平坦化
+            //     随后报 "Instruction does not dominate all uses"
+            //     —— 实测踩过,现象是"看起来跑了但满屏支配错误"。
+            //
+            // 用**局部**的 flattenThis 而不是直接读成员:这个循环在并行的
+            // 多线程里跑,任何一个文件失败就把它置 false 是竞态。
+            // 单个文件失败只影响它自己 —— 退回普通编译即可。
+            bool flattenThis = flatten;
+            if (flattenThis) {
+                const QString bcPath = job.object + QStringLiteral(".bc");
+                const QString r2mPath = job.object + QStringLiteral(".r2m.bc");
+                const QString flaPath = job.object + QStringLiteral(".fla.bc");
+                QString flatErr;
+
+                auto giveUp = [&](const QString &why) {
+                    emit log(QStringLiteral("  | %1: %2,改用普通编译")
+                                     .arg(QFileInfo(job.source).fileName(), why));
+                    flattenThis = false;
+                };
+
+                // 段 1: .cpp -> .bc
+                QStringList bcArgs = commonArgs;
+                bcArgs << QStringLiteral("-c") << job.source
+                       << QStringLiteral("-o") << bcPath
+                       << QStringLiteral("-emit-llvm")
+                       << QStringLiteral("-O0") << QStringLiteral("-g0")
+                       << QStringLiteral("-Xclang")
+                       << QStringLiteral("-disable-O0-optnone");
+                if (!runTool(config.zigExe, bcArgs,
+                             QFileInfo(job.source).absolutePath(), flatErr)) {
+                    giveUp(QStringLiteral("生成 bitcode 失败"));
+                } else {
+                    // 段 2: reg2mem
+                    QStringList r2mArgs;
+                    r2mArgs << QStringLiteral("-passes=function(reg2mem)")
+                            << bcPath << QStringLiteral("-o") << r2mPath;
+                    if (!runTool(config.optExe, r2mArgs,
+                                 QFileInfo(job.source).absolutePath(), flatErr)) {
+                        giveUp(QStringLiteral("reg2mem 失败"));
+                    } else {
+                        // 段 3: 平坦化
+                        QStringList flaArgs;
+                        flaArgs << QStringLiteral("-load-pass-plugin=") + config.flaPlugin
+                                << QStringLiteral("-passes=function(ahx-fla)")
+                                << r2mPath << QStringLiteral("-o") << flaPath;
+                        if (!runTool(config.optExe, flaArgs,
+                                     QFileInfo(job.source).absolutePath(), flatErr)) {
+                            giveUp(QStringLiteral("平坦化失败"));
+                        }
+                    }
+                }
+
+                if (flattenThis) {
+                    // 段 4: 混淆后的 bitcode -> 目标文件
+                    args << QStringLiteral("-c") << flaPath
+                         << QStringLiteral("-o") << job.object;
+                }
+            }
+
+            if (!flattenThis) {
+                args << QStringLiteral("-c") << job.source << QStringLiteral("-o") << job.object;
+            }
+
             job.proc->start(config.zigExe, args);
             if (!job.proc->waitForStarted(20000)) {
                 errorMessage = QStringLiteral("无法启动 zig 编译 %1:%2")
