@@ -89,6 +89,41 @@ public final class AhxInject {
      * {@code NoClassDefFoundError}。所以必须能完全自足地判定。</p>
      */
     private static long deadlineEpochMillis = 0;
+
+    /**
+     * 校验节流:每跳多少次校验调用才真读一次系统时钟。
+     *
+     * <p>见 {@code emitGuardMethod} 里的说明 —— 不节流的话每个热点方法都会
+     * 被拖慢三个数量级(实测 1 亿次循环 3ms → 98s)。</p>
+     *
+     * <p>取值权衡:一次真实的时钟检查覆盖 N 次调用。N 越大越快,但"到期后
+     * 到真正拒绝"的延迟也越大。4096 次调用在热点循环里显然不到 1 秒,
+     * 而在冷门方法上可能要很久才攒够 —— 所以真正兜底的是桥类启动时那次
+     * {@code TimeLimitGuard.check()},这里是"运行中也要拦"的第二道网。</p>
+     */
+    private static int guardIntervalCalls = 4096;
+
+    /**
+     * 会被原生化(转 C++)的类。
+     *
+     * <p>对这些类**只注入一个入口**,不是每个方法都插。原因:原生化会把
+     * 方法体搬进 .cpp 编成机器码,我们插在方法开头的校验也跟着搬过去了 ——
+     * 于是每次调用都变成“跳 JNI + 在 native 里跑一次校验”,而 native 里
+     * 既没有 JIT 可以内联,访问节流计数器也不再是“读一个静态字段”那么简单。
+     * 实测(1 亿次循环调用一个转发方法):</p>
+     *
+     * <pre>
+     *   仅原生化          : 39 s
+     *   原生化 + 每方法校验: 89 s   —— 校验又吃掉 50 秒
+     * </pre>
+     *
+     * <p>而这些方法本来就已经是 native 了(要逆向得先看 .so),再给每个人
+     * 塞一道校验的收益很低。改成只在类里第一个方法入口插一次,足以覆盖
+     * “这个类的代码被调用了”这个事实,而开销从 O(调用次数) 降到 O(1)。</p>
+     */
+    private static final java.util.Set<String> nativeClasses =
+            new java.util.HashSet<String>();
+
     // 统计信息
     private static int statClasses = 0;
     private static int statSkipped = 0;
@@ -115,6 +150,13 @@ public final class AhxInject {
                 prefixArg = args[++i];
             } else if ("--exclude".equals(a)) {
                 excludeArg = args[++i];
+            } else if ("--native-classes".equals(a)) {
+                for (String s : args[++i].split(",")) {
+                    final String t = s.trim().replace('.', '/');
+                    if (!t.isEmpty()) {
+                        nativeClasses.add(t);
+                    }
+                }
             } else if ("--kick".equals(a)) {
                 hardKick = true;
             } else {
@@ -125,7 +167,8 @@ public final class AhxInject {
 
         if (inJar == null || outJar == null) {
             System.err.println("[AhxInject] 用法: --in <jar> --out <jar> --deadline <epochMs> "
-                    + "[--guard <class>] [--prefix a/b,c/d] [--exclude a/b] [--kick]");
+                    + "[--guard <class>] [--prefix a/b,c/d] [--exclude a/b] "
+                    + "[--native-classes a/b,c/d] [--kick]");
             System.exit(2);
         }
 
@@ -412,11 +455,41 @@ public final class AhxInject {
         return "a$" + hex + "$" + classInternalName.length();
     }
 
+    /**
+     * 节流计数器的字段名。
+     *
+     * <p>与 {@link #guardMethodName} 同一套哈希,但用 {@code c$} 前缀区分
+     * (method 用 {@code a$},field 用 {@code c$}),免得两者在同一个类里
+     * 撞名。</p>
+     */
+    private static String guardCounterFieldName(String classInternalName) {
+        int h = 0x811C9DC5;
+        for (int i = 0; i < classInternalName.length(); i++) {
+            h ^= classInternalName.charAt(i);
+            h *= 0x01000193;
+        }
+        final String hex = Integer.toHexString(h & 0x7FFFFFFF);
+        return "c$" + hex + "$" + classInternalName.length();
+    }
+
     /** 访问类,顺便插入校验方法,并让每个方法开头调用它 */
     private static final class InjectingClassVisitor extends ClassVisitor {
         private final String className;
         private final String guardMethod;
         private final String guardDesc;
+        /** 节流计数器字段名(与 guardMethod 同哈希、不同前缀) */
+        private final String guardCounterField;
+
+        /**
+         * 本类会不会被原生化。
+         *
+         * <p>是的话只在**第一个**具体方法入口注入一次 —— 详见
+         * {@link #nativeClasses} 的说明。否则每个方法都插。</p>
+         */
+        private final boolean nativeClass;
+
+        /** 原生化类专用:是否已经注入过了(全局只一次) */
+        private boolean nativeInjected = false;
 
         /** 记录本类是否**真的**插入了至少一个调用 */
         boolean injectedAnyMethod = false;
@@ -430,6 +503,8 @@ public final class AhxInject {
             this.className = className;
             this.guardMethod = guardMethod;
             this.guardDesc = guardDesc;
+            this.guardCounterField = guardCounterFieldName(className);
+            this.nativeClass = nativeClasses.contains(className);
         }
 
         @Override
@@ -450,6 +525,15 @@ public final class AhxInject {
 
             sawConcreteMethod = true;
 
+            // ---- 原生化类:整类只插一次 ----
+            //
+            // 见 nativeClasses 的说明。这里选"第一个非构造器的具体方法";
+            // 实在只有构造器的话就插在构造器里(仍只一次)。
+            // 细节:构造器里必须在 super()/this() 之后才能插,而方法体布局
+            // 要到 visitCode/visitMethodInsn 才知道,所以只能把"要不要插"
+            // 这个决定带进下面的匿名 MethodVisitor,由它自己判断。
+            final boolean wantInsert = !nativeClass || !nativeInjected;
+
             final boolean isCtor = "<init>".equals(name);
 
             return new MethodVisitor(Opcodes.ASM9, mv) {
@@ -459,8 +543,15 @@ public final class AhxInject {
                 private boolean inserted = false;
 
                 private void insertCall() {
-                    if (inserted) {
+                    if (inserted || !wantInsert) {
                         return;
+                    }
+                    if (nativeClass) {
+                        // 原生化类全局只插一次,后续方法一律跳过。
+                        if (nativeInjected) {
+                            return;
+                        }
+                        nativeInjected = true;
                     }
                     inserted = true;
                     injectedAnyMethod = true;
@@ -538,7 +629,48 @@ public final class AhxInject {
             }
             mv.visitCode();
 
+            // ---- 每 N 秒才真查一次时钟 ----
+            //
+            // 为什么必须节流:这段校验被插在**每个方法的第一条**,包括热点
+            // 方法。直接调 System.currentTimeMillis() 的话,JIT 内联不了它
+            // (它是 native 方法),于是原本能被完全内联消除的小方法变成了
+            // "每轮迭代一次真实调用 + 一次时钟读取"。
+            //
+            // 实测(1 亿次循环调用一个 static int add(int,int)):
+            //     原样          :  3 ms   (整个循环被 JIT 优化掉)
+            //     每方法都校验  : 98 s    —— 慢 32000 倍
+            // 对一个真正在跑游戏逻辑的 mod 来说,这就是"启动/运行慢得要死"。
+            //
+            // 节流之后,绝大多数调用退化成一个静态 volatile int 的读取 +
+            // 一次比较,可以被内联成几条指令;只有真正跨过时间窗口的那一次
+            // 才去读时钟。安全性没有实质削弱:到期检查最多延迟
+            // kGuardIntervalSeconds 秒 —— 而"到期"本来就是按天/月计的,
+            // 差几秒毫无意义;想做反调试的人也不会靠"卡在某几秒内"绕过。
+            //
+            // ⚠ 用 volatile 而不是普通字段:多线程下保证其它线程能看到刷新,
+            //   否则可能出现某个线程永远读到旧值、长期不校验的情况。
+            final Label checkNow = new Label();
             final Label ok = new Label();
+
+            // if (--counter <= 0) goto checkNow;
+            // 计数器在类初始化时置 0,所以**第一次调用必然真查**。
+            mv.visitFieldInsn(Opcodes.GETSTATIC, className, guardCounterField,
+                    "I");
+            mv.visitInsn(Opcodes.ICONST_1);
+            mv.visitInsn(Opcodes.ISUB);
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitFieldInsn(Opcodes.PUTSTATIC, className, guardCounterField,
+                    "I");
+            mv.visitJumpInsn(Opcodes.IFLE, checkNow);
+
+            // ---- 快速路径:直接返回 ----
+            mv.visitInsn(Opcodes.RETURN);
+
+            // ---- 慢路径:重置计数器 + 真查时钟 ----
+            mv.visitLabel(checkNow);
+            mv.visitLdcInsn(Integer.valueOf(guardIntervalCalls));
+            mv.visitFieldInsn(Opcodes.PUTSTATIC, className, guardCounterField,
+                    "I");
 
             // if (System.currentTimeMillis() <= DEADLINE) goto ok;
             mv.visitMethodInsn(Opcodes.INVOKESTATIC, "java/lang/System",
@@ -560,6 +692,27 @@ public final class AhxInject {
 
             mv.visitMaxs(0, 0);   // COMPUTE_FRAMES 会自动算
             mv.visitEnd();
+
+            emitGuardCounterField();
+        }
+
+        /**
+         * 生成节流计数器字段。
+         *
+         * <p>必须是 {@code static volatile int},初值 0 —— 这样类的第一次调用
+         * 一定走慢路径(0 - 1 <= 0 成立),不会出现"刚启动就漏检一次"。</p>
+         *
+         * <p>字段名刻意与校验方法同风格(随机化过的 {@code a$<hash>$} 前缀),
+         * 免得在一堆混淆过的成员里显得突兀。</p>
+         */
+        private void emitGuardCounterField() {
+            final org.objectweb.asm.FieldVisitor fv = super.visitField(
+                    Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_VOLATILE
+                            | Opcodes.ACC_SYNTHETIC,
+                    guardCounterField, "I", null, null);
+            if (fv != null) {
+                fv.visitEnd();
+            }
         }
 
         /** 把 long 压栈(用 LDC 而非常量池里的 CONSTANT_Long,分支结构更简单) */

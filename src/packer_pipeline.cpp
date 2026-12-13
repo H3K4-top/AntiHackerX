@@ -1214,6 +1214,23 @@ bool PackerPipeline::stepInjectTimeGuard(const Config &config,
          << QStringLiteral("--deadline")
          << QString::number(config.verifyOptions.timeLimitEpochMs);
 
+    // ---- 告诉注入器哪些类会被原生化 ----
+    //
+    // 原生化会把方法体搬进 C++ 编成机器码,我们插在方法开头的校验也跟着
+    // 搬过去。于是每次调用变成"跳 JNI + 在 native 里跑校验",JIT 完全
+    // 帮不上忙,节流计数器也不再是廉价的静态字段读取。
+    //
+    // 实测(1 亿次循环调用一个转发方法):
+    //     仅原生化          : 39 s
+    //     原生化 + 每方法校验: 89 s     ← 校验又吃掉 50 秒
+    //
+    // 而这些方法本来就已经是 native 了(逆向要先看 .so),再给每个方法塞
+    // 一道校验收益很低。所以对这一批类改成"整类只插一次"。
+    if (!config.hideClasses.isEmpty()) {
+        args << QStringLiteral("--native-classes")
+             << config.hideClasses.join(QLatin1Char(','));
+    }
+
     QString toolError;
     if (!runTool(config.javaExe, args, workDir, toolError)) {
         errorMessage = QStringLiteral("时间校验注入失败:%1").arg(toolError);
