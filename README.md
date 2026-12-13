@@ -303,8 +303,41 @@ client.Launcher=true
 | 反 Agent | 检查启动参数里的 `-javaagent` |
 | **反篡改** | 对全部非类文件做 ECDSA-P256 签名校验,被改动则拒绝加载 |
 | 反虚拟机运行 | 固件/厂商指纹检测 |
+| **反编译器对抗** | 往字节码里埋非法泛型签名,让 JADX/CFR/Fernflower 反编译即报错 |
+| 控制流平坦化 | 原生化后的 C++ 转 LLVM bitcode,把方法打散成状态机 |
+| 时间炸弹 | 到期拒绝启动,校验分散注入 + JAR 时间戳防回拨 |
 | 版权弹窗 | 启动时展示加壳版权提示(无头环境自动退化为日志) |
 | 隐藏主类 | 配合「要隐藏的类」把选中类转成原生 |
+
+#### 反编译器对抗
+
+即使有人把载荷解密、dump 出原始 `.class`,用反编译器打开也基本读不出东西 ——
+签名解析阶段就抛异常:
+
+```
+/* JADX WARN: Field signature parse error: encode1I
+   jadx.core.utils.exceptions.JadxRuntimeException:
+       Unknown type char: ';' (0x3b)
+       at ...SignatureParser.consumeType(SignatureParser.java:163)
+*/
+```
+
+实测(41MB / 167 类的真实项目):JADX 输出约 **1000 条**这类错误 ——
+`Failed to parse method signature` 297 条、`Field signature parse error` 188 条、
+`Failed to parse class signature` 41 条,源码基本被警告注释淹没。
+
+原理是往 **JVM 不读**的属性里塞垃圾:JVM 执行时完全忽略 `Signature`
+属性和未知注解,只有反编译器/反射会解析它们。因此**运行时零开销**。
+代价是 JAR 体积涨约 140%。
+
+> ⚠ 它会把业务类的泛型签名弄成垃圾。如果项目里有
+> `getGenericSuperclass()` / `getGenericReturnType()` 这类**泛型反射**,
+> 会失效。Java 常见的序列化库(Jackson/Gson)大多数场景不用泛型反射,
+> 但用到的话不要开。
+>
+> 主类与 `top/h3k4/*` 自动豁免 —— 它们在明文区,污染了就是启动即崩。
+>
+> 需要 `libs/nullfuscator-0.2.6.jar`(MIT 协议);缺失时自动跳过。
 
 ### 产物长什么样
 

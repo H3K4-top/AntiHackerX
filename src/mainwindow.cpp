@@ -422,6 +422,7 @@ void MainWindow::loadSettings() {
     if (chkAntiTamper)    chkAntiTamper->setChecked(settings.value("ui/antiTamper", false).toBool());
     if (chkAntiVmRun)     chkAntiVmRun->setChecked(settings.value("ui/antiVmRun", true).toBool());
     if (chkVMProtect)     chkVMProtect->setChecked(settings.value("ui/vmProtect", false).toBool());
+    if (chkAntiDecompile) chkAntiDecompile->setChecked(settings.value("ui/antiDecompile", false).toBool());
     if (chkCopyright)     chkCopyright->setChecked(settings.value("ui/copyright", true).toBool());
     if (chkHideMainClass) chkHideMainClass->setChecked(settings.value("ui/hideMainClass", true).toBool());
     if (radEncryptDeep)   radEncryptDeep->setChecked(settings.value("ui/deepObfuscation", true).toBool());
@@ -477,6 +478,7 @@ void MainWindow::saveSettings() {
     if (chkAntiTamper)  settings.setValue("ui/antiTamper", chkAntiTamper->isChecked());
     if (chkAntiVmRun)   settings.setValue("ui/antiVmRun", chkAntiVmRun->isChecked());
     if (chkVMProtect)   settings.setValue("ui/vmProtect", chkVMProtect->isChecked());
+    if (chkAntiDecompile) settings.setValue("ui/antiDecompile", chkAntiDecompile->isChecked());
     if (chkCopyright)   settings.setValue("ui/copyright", chkCopyright->isChecked());
     if (chkHideMainClass) settings.setValue("ui/hideMainClass", chkHideMainClass->isChecked());
     if (radEncryptDeep) settings.setValue("ui/deepObfuscation", radEncryptDeep->isChecked());
@@ -696,12 +698,6 @@ void MainWindow::onStartObfuscation() {
     if (chkAntiTamper && chkAntiTamper->isChecked()) {
         appendLog("[提示] 「反篡改」将对产物里全部非类文件(p.dat / *.so / plugin.yml 等)"
                   "做 ECDSA-P256 签名校验,被修改后插件拒绝加载。");
-    }
-    if (chkVMProtect && chkVMProtect->isChecked()) {
-        appendLog("[提示] 「控制流平坦化」已开启:原生化后会先把 C++ 转成 LLVM "
-                  "bitcode,经 opt 插件打散控制流后再编译。\n"
-                  "       需要 libs/llvm17/opt 与 libs/AhxFlattening.so;"
-                  "缺失时会自动跳过(不影响出包)。");
     }
     const QStringList hideClasses = selectedHideClasses();
     if (!hideClasses.isEmpty()) {
@@ -1032,6 +1028,21 @@ QGroupBox *MainWindow::createPaperPluginGroup(QWidget *parent) {
     connect(chkTimeLimit, &QCheckBox::toggled, editTimeLimit,
             &QDateTimeEdit::setEnabled);
 
+    chkAntiDecompile = new QCheckBox("反编译器对抗", protectGroup);
+    chkAntiDecompile->setToolTip(
+            "往字节码里埋非法泛型签名 + 未知属性。\n\n"
+            "效果:即使有人解密载荷、dump 出原始 class,JADX / CFR /\n"
+            "Fernflower / JD-GUI 打开也只会刷出一大堆\n"
+            "  Failed to parse method signature\n"
+            "  Field signature parse error\n"
+            "源码基本不可读。\n\n"
+            "运行时零开销 —— JVM 根本不读这些属性,只用于泛型反射。\n"
+            "代价:JAR 体积涨约 140%。\n\n"
+            "需要 libs/nullfuscator-0.2.6.jar;缺失时自动跳过。\n"
+            "⚠ 会把业务类的泛型签名弄成垃圾 —— 如果项目里有\n"
+            "   getGenericSuperclass() 这类泛型反射,会失效。");
+    chkAntiDecompile->setChecked(false);
+
     chkCopyright = new QCheckBox("版权弹窗", protectGroup);
     chkCopyright->setToolTip(
             "启动时展示加壳程序的版权与许可证信息。\n"
@@ -1044,9 +1055,10 @@ QGroupBox *MainWindow::createPaperPluginGroup(QWidget *parent) {
     protectLayout->addWidget(chkAntiTamper, 0, 2);
     protectLayout->addWidget(chkAntiVmRun, 1, 0);
     protectLayout->addWidget(chkVMProtect, 1, 1);
-    protectLayout->addWidget(chkCopyright, 1, 2);
-    protectLayout->addWidget(chkTimeLimit, 2, 0);
-    protectLayout->addWidget(editTimeLimit, 2, 1, 1, 2);
+    protectLayout->addWidget(chkAntiDecompile, 1, 2);
+    protectLayout->addWidget(chkCopyright, 2, 0);
+    protectLayout->addWidget(chkTimeLimit, 3, 0);
+    protectLayout->addWidget(editTimeLimit, 3, 1, 1, 2);
     protectLayout->setColumnStretch(3, 1);
 
     groupLayout->addWidget(protectGroup);
@@ -1690,6 +1702,7 @@ bool MainWindow::buildPipelineConfig(PackerPipeline::Config &config,
     // NOBF 生成的 C++ 先转 bitcode,经 opt 插件做平坦化,再编译成原生库。
     // 依赖 opt + 插件,缺失时流水线会自己跳过并打日志 —— 不会让打包失败。
     config.enableFlattening = chkVMProtect && chkVMProtect->isChecked();
+    config.enableAntiDecompile = chkAntiDecompile && chkAntiDecompile->isChecked();
 
     // Minecraft 插件 / 模组必须给平台 API,否则验证模块编不过
     config.extraClassPath = extraClassPath;

@@ -73,6 +73,12 @@ QString Layout::templateText(const QString &inputJarName) {
       << ";   把每个方法的控制流打散成状态机再编译。需 libs/llvm17/opt 与\n"
       << ";   libs/AhxFlattening.so,缺失时自动跳过。含 invoke/landingpad 的函数会跳过。\n"
       << "flattening=false\n"
+      << "; 反编译器对抗:往字节码里埋非法泛型签名 + 未知属性。\n"
+      << ";   效果:即使有人解密载荷、dump 出原始 class,JADX / CFR /\n"
+      << ";   Fernflower 打开也只会得到成百上千条 parse error,\n"
+      << ";   源码基本不可读。JVM **不读**这些属性,所以运行时零开销。\n"
+      << ";   需 libs/nullfuscator-0.2.6.jar,缺失时自动跳过。\n"
+      << "antiDecompile=false\n"
       << "; 时间炸弹:到期后**拒绝启动**(不删任何文件)。\n"
       << "; 格式 yyyy-MM-dd HH:mm / yyyy-MM-dd / yy-MM-dd HH:mm / yy-MM-dd;\n"
       << ";   精确到时分;只写日期时算到当天 23:59:59。留空 = 不限制。\n"
@@ -261,6 +267,9 @@ bool load(const QString &configPath, const QString &inputJar,
     config.enableFlattening = boolean(kGroupProtection, "flattening", false);
     config.verifyOptions.antiTamper =
             boolean(kGroupProtection, "antiTamper", false);
+    // 反编译器对抗(第 9.5 步)。缺 jar 时流水线自己跳过。
+    config.enableAntiDecompile =
+            boolean(kGroupProtection, "antiDecompile", false);
     config.verifyOptions.showCopyright =
             boolean(kGroupProtection, "showCopyright", true);
     // 时间炸弹。支持 yyyy-MM-dd、yy-MM-dd 以及它们后面加 HH:mm。

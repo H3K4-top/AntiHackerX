@@ -1,0 +1,49 @@
+defaults {
+  exempt = [
+    "class{^top/h3k4/}",
+    "class{^m/Core$}"
+  ]
+}
+
+# ---- 反编译器对抗 ----
+# level 3 = 类 + 字段 + 方法 全加
+antiDecompiler { enabled: true, level: 3 }
+
+# badSignatures        : 往辅助类里塞非法泛型签名
+# badRealClassSignatures: 连真实业务类的签名一起污染
+# 两个都要开才有效 —— 只开前者时 JADX 一条错都不报。
+antiDeobf { enabled: true, level: 3, badSignatures: true, badRealClassSignatures: true }
+
+# 追加合法的零长度未知属性
+fileCrasher { enabled: true }
+
+# stripSignatures 必须 false —— 否则刚写进去的垃圾签名会被洗掉
+sourceStrip { enabled: true, stripLineNumbers: true, stripLocalVars: true, stripSignatures: false }
+
+# 改名交给上游 jar-obfuscator,这里再改一次会和它的 mapping 冲突
+classRenamer  { enabled: false }
+methodRenamer { enabled: false }
+fieldRenamer  { enabled: false }
+resourceRenamer { enabled: false }
+
+# 有运行时开销的一律关掉
+stringEncryption { enabled: false }
+flatten          { enabled: false }
+numberEncryption { enabled: false }
+referenceHiding  { enabled: false }
+fieldIndirection { enabled: false }
+crossClassDispersion { enabled: false }
+semanticCore     { enabled: false }
+semanticFabric   { enabled: false }
+antiDebug        { enabled: false }
+
+budgets {
+  jarGrowthAllowanceBytes: 524288
+  classGrowthAllowance: 64
+  methodGrowthAllowance: 512
+  instructionGrowthAllowance: 8192
+  maxJarGrowthPercent: 200
+  maxClassGrowthPercent: 0
+  maxMethodGrowthPercent: 500
+  maxInstructionGrowthPercent: 500
+}

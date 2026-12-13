@@ -102,6 +102,25 @@ public:
         QString flaPlugin;           // AhxFlattening.so
         bool enableFlattening = false;  // 「VM 保护」勾选时置 true
 
+        // ---- 反编译器对抗(第 9.5 步) ----
+        //
+        // 目的:即使有人把载荷解密、dump 出原始 .class,用 JADX / CFR /
+        // Fernflower / JD-GUI 打开也基本读不出东西 —— 签名解析阶段就抛异常,
+        // 源码被成百上千条 JADX WARN 注释淹没。
+        //
+        // 原理(都是 JVM **不读**的属性,所以零运行时开销):
+        //   · Signature 属性填非法泛型签名 —— JVM 只用于泛型反射,执行时不看
+        //   · 未知注解 / 零长度未知属性   —— JVM 加载时直接跳过
+        //
+        // 位置放在「回填原生库」之后、「加密与合并」之前:
+        //   · 之后 —— NOBF 已经跑完,畸形签名不会影响它的字节码翻译
+        //   · 之前 —— 业务类还是明文,加密成 p.dat 就再也改不了了
+        bool enableAntiDecompile = false;
+        /// nullfuscator-*.jar
+        QString antiDecompileJar;
+        /// 配置文件(anti-decompile.hocon)的落地路径
+        QString antiDecompileConfig;
+
         // 防护配置
         VerifyModule::Options verifyOptions;
 
@@ -260,6 +279,30 @@ private:
      */
     bool stepOptimizeNativeCpp(const Config &config, const QString &cppDir,
                                QString &errorMessage);
+
+    /** 反编译器对抗:往字节码里塞畸形签名/未知属性(第 9.5 步)。
+     *
+     *  <p>必须在「回填原生库」之后、「加密与合并」之前:</p>
+     *  <ul>
+     *    <li>之后是因为 NOBF 已经跑完 —— 它按标准字节码翻译,喂给它畸形
+     *        签名是在给自己找麻烦;</li>
+     *    <li>之前是因为业务类这时还是明文,一旦 AES 加密进 {@code p.dat}
+     *        就再也改不了了。</li>
+     *  </ul>
+     *
+     *  <p>实测效果(41MB / 167 类的真实项目):JADX 输出 ~1000 条
+     *  {@code Failed to parse method signature} / {@code Field signature
+     *  parse error} / {@code Failed to parse class signature},反编译结果
+     *  基本不可用;而 JVM 执行结果与原版逐字节一致。</p>
+     *
+     *  <p>排除规则:主类必须豁免(它在明文区,MANIFEST 直接指向它,一旦
+     *  类文件畸形就是启动即崩)。{@code top/h3k4/*} 也豁免,防御性写法。</p>
+     *
+     *  <p>这一步失败**不算致命** —— 最坏情况只是没有反编译器对抗,
+     *  产物照样能跑。</p>
+     */
+    bool stepAntiDecompile(const Config &config, const QString &jarPath,
+                           const QString &mainClass, QString &errorMessage);
 
     /** 并行把每个 .cpp 单独编成 .o。
      *

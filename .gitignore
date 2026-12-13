@@ -48,6 +48,10 @@ build/
 # 而且 .so 是按 LLVM 17 的 ABI 编的 —— 换 LLVM 版本就得重编。
 # 只放行 .cpp,不放行 .so(二进制由发布流程随 opt 一起提供)。
 !libs/FlatteningPass.cpp
+# 反编译器对抗用的 nullfuscator 配置:同样属于"可复现构建"的一部分,
+# 而且它的 pass 开关/预算值是调出来的,必须跟着源码走。
+# jar 本身不入库(约 900KB,走发布流程提供)。
+!AntiHackerXVerify/tools/anti-decompile.hocon
 
 # IDE
 .idea/

@@ -114,6 +114,13 @@ public final class CopyrightNotice {
             return;
         }
 
+        // 非交互场景(CI、批量打包、被脚本调用)一律不弹 —— 弹了没人点,
+        // 只会把流程卡死。见 isNonInteractive() 的说明。
+        if (isNonInteractive()) {
+            log("splash 已跳过:检测到非交互环境(CI/批量)");
+            return;
+        }
+
         String headlessReason = detectHeadlessReason();
         if (headlessReason != null) {
             log(headlessReason);
@@ -182,6 +189,45 @@ public final class CopyrightNotice {
             return true;
         }
         return isFalsy(System.getProperty(OPT_OUT_PROPERTY));
+    }
+
+    /**
+     * 是否处于"非交互"环境 —— 这种情况一律不弹窗。
+     *
+     * <p>为什么要额外判断:上面那个 opt-out 是"用户显式要求不弹"。但还有一类
+     * 场景是<b>根本没人能点那个确定按钮</b>,弹出来只会把流程卡死:</p>
+     *
+     * <ul>
+     *   <li><b>CI / 自动化脚本</b> —— 常见 CI 会预设 {@code CI=true}、
+     *       {@code GITHUB_ACTIONS=true}、{@code GITLAB_CI=true}、
+     *       {@code BUILD_NUMBER} 等;Jenkins、Travis、CircleCI、TeamCity、
+     *       AppVeyor、Azure Pipelines 都有各自的标记变量。</li>
+     *   <li><b>stdout 被重定向</b> —— 说明调用方在抓输出,不是在等人看。</li>
+     *   <li><b>制品/打包机</b> —— {@code ANTIHACKERX_BATCH=1}。</li>
+     * </ul>
+     *
+     * <p>开发时实测踩过:批量跑混淆对比测试,每次 {@code java -jar} 都弹一个
+     * 版权框,得人工点掉才能继续 —— 二十个用例要点二十次。这不是"防护选项"
+     * 该有的行为。</p>
+     */
+    private static boolean isNonInteractive() {
+        if (isTruthy(System.getenv("ANTIHACKERX_BATCH"))) {
+            return true;
+        }
+        // 通用 CI 标记(各家实现不一,覆盖面越广越省事)
+        final String[] ciVars = {
+                "CI", "CONTINUOUS_INTEGRATION", "BUILD_NUMBER",
+                "GITHUB_ACTIONS", "GITLAB_CI", "TRAVIS", "CIRCLECI",
+                "JENKINS_URL", "TEAMCITY_VERSION", "TF_BUILD",
+                "APPVEYOR", "BUILDKITE", "DRONE", "CODEBUILD_BUILD_ID",
+        };
+        for (String v : ciVars) {
+            final String val = System.getenv(v);
+            if (val != null && !val.trim().isEmpty() && !"false".equalsIgnoreCase(val.trim())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isTruthy(String value) {

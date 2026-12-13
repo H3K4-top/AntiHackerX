@@ -76,6 +76,60 @@ const char *const kDarwinJniMd =
         "\n"
         "#endif\n";
 
+/** nullfuscator 的配置内容(反编译器对抗专用)。
+ *
+ *  内嵌一份是为了发布版能直接用 —— 用户机器上不会有 tools/ 目录。
+ *  磁盘上的 tools/anti-decompile.hocon 优先(开发时改完立即生效)。
+ *
+ *  ⚠ 这份内容必须和 AntiHackerXVerify/tools/anti-decompile.hocon 保持一致。
+ *  两者的差异只在 defaults.exempt —— 这里不带主类,由 stepAntiDecompile
+ *  在运行时把主类名拼进去。 */
+const char *const kAntiDecompileHocon =
+        "# ---- 反编译器对抗 ----\n"
+        "# level 3 = 类 + 字段 + 方法 全加\n"
+        "antiDecompiler { enabled: true, level: 3 }\n"
+        "\n"
+        "# badSignatures        : 往辅助类里塞非法泛型签名\n"
+        "# badRealClassSignatures: 连真实业务类的签名一起污染\n"
+        "# 两个都要开才有效 —— 只开前者时 JADX 一条错都不报。\n"
+        "antiDeobf { enabled: true, level: 3, badSignatures: true,"
+        " badRealClassSignatures: true }\n"
+        "\n"
+        "# 追加合法的零长度未知属性\n"
+        "fileCrasher { enabled: true }\n"
+        "\n"
+        "# stripSignatures 必须 false —— 否则刚写进去的垃圾签名会被洗掉\n"
+        "sourceStrip { enabled: true, stripLineNumbers: true,"
+        " stripLocalVars: true, stripSignatures: false }\n"
+        "\n"
+        "# 改名交给上游 jar-obfuscator,这里再改一次会和它的 mapping 冲突\n"
+        "classRenamer  { enabled: false }\n"
+        "methodRenamer { enabled: false }\n"
+        "fieldRenamer  { enabled: false }\n"
+        "resourceRenamer { enabled: false }\n"
+        "\n"
+        "# 有运行时开销的一律关掉\n"
+        "stringEncryption { enabled: false }\n"
+        "flatten          { enabled: false }\n"
+        "numberEncryption { enabled: false }\n"
+        "referenceHiding  { enabled: false }\n"
+        "fieldIndirection { enabled: false }\n"
+        "crossClassDispersion { enabled: false }\n"
+        "semanticCore     { enabled: false }\n"
+        "semanticFabric   { enabled: false }\n"
+        "antiDebug        { enabled: false }\n"
+        "\n"
+        "budgets {\n"
+        "  jarGrowthAllowanceBytes: 524288\n"
+        "  classGrowthAllowance: 64\n"
+        "  methodGrowthAllowance: 512\n"
+        "  instructionGrowthAllowance: 8192\n"
+        "  maxJarGrowthPercent: 200\n"
+        "  maxClassGrowthPercent: 0\n"
+        "  maxMethodGrowthPercent: 500\n"
+        "  maxInstructionGrowthPercent: 500\n"
+        "}\n";
+
 /** 把内嵌资源释放成磁盘上的文件 */
 bool releaseResource(const QString &resourcePath, const QString &targetPath,
                      QString &errorMessage) {
@@ -546,6 +600,14 @@ PackerPipeline::Config PackerPipeline::defaultConfig() {
     config.nobfJar = firstExisting({
         appDir + "/libs/native-obfuscator.jar",
     });
+    // 反编译器对抗用的 nullfuscator。找不到就自动跳过这一步(只告警),
+    // 不影响出包 —— 老用户机器上可能还没有这个 jar。
+    config.antiDecompileJar = firstExisting({
+        appDir + "/libs/nullfuscator-0.2.6.jar",
+    });
+    config.antiDecompileConfig = firstExisting({
+        projectRoot + "/AntiHackerXVerify/tools/anti-decompile.hocon",
+    });
     // ⚠ 优先用 appDir(libs/zig)而不是 projectRoot:
     //
     // 磁盘上可能同时存在两份 zig —— 源码树的 libs/zig 和打包器旁边的
@@ -943,6 +1005,26 @@ void PackerPipeline::run(const Config &config) {
         && !stepPatchLoader(config, QFileInfo(userNativeJar).absolutePath(), error)) {
         fail(QStringLiteral("回填原生库"));
         return;
+    }
+
+    // ---- 9.5 反编译器对抗 ----
+    //
+    // 放在这里而不是更早,有两个硬理由:
+    //   · 必须晚于 NOBF —— 它按标准字节码逐条翻译,喂畸形签名进去
+    //     会让它报错退场(而且那种错很难看懂);
+    //   · 必须早于「加密与合并」—— 业务类一旦 AES 加密进 p.dat,
+    //     就再也没有机会改它的字节码了。
+    //
+    // 改的是 userNativeJar(载荷源),不是原始 userJar —— 前者已经包含
+    // NOBF 生成的原生 stub,后者不会进最终载荷。
+    if (config.enableAntiDecompile) {
+        const QString mainClass = config.originalMainClass.trimmed();
+        if (!stepAntiDecompile(config, userNativeJar, mainClass, error)) {
+            // 只告警不中断:这一步失败最坏就是没有反编译器对抗,
+            // 产物照样能跑。不能因为它把整个打包废掉。
+            emit log(QStringLiteral("[警告] 反编译器对抗失败(产物仍可用):%1").arg(error));
+            error.clear();
+        }
     }
 
     // ---- 10. 组装注入目录并合并 ----
@@ -2303,6 +2385,97 @@ bool PackerPipeline::stepOptimizeNativeCpp(const Config &config,
         emit log(QStringLiteral("原生代码优化: %1 个文件(免构造 refs %2 处)")
                          .arg(patchedFiles).arg(droppedRefs));
     }
+    return true;
+}
+
+bool PackerPipeline::stepAntiDecompile(const Config &config,
+                                       const QString &jarPath,
+                                       const QString &mainClass,
+                                       QString &errorMessage) {
+    if (config.antiDecompileJar.isEmpty()
+            || !QFileInfo::exists(config.antiDecompileJar)) {
+        errorMessage = QStringLiteral(
+                "未找到 nullfuscator(jar):%1\n"
+                "请把 nullfuscator-0.2.6.jar 放到程序目录下的 libs/")
+                               .arg(config.antiDecompileJar);
+        return false;
+    }
+
+    // ---- 配置文件 ----
+    //
+    // 优先用磁盘上那份(开发时改完立刻生效);没有就从内嵌资源释放一份。
+    // 与 AhxInject/AhxPacker 的做法一致。
+    QString cfgPath = config.antiDecompileConfig;
+    if (cfgPath.isEmpty() || !QFileInfo::exists(cfgPath)) {
+        cfgPath = QDir(QFileInfo(jarPath).absolutePath())
+                          .filePath(QStringLiteral("anti-decompile.hocon"));
+        if (!writeFile(cfgPath, QString::fromUtf8(kAntiDecompileHocon), errorMessage)) {
+            return false;
+        }
+    }
+
+    // ---- 把主类追加进排除表 ----
+    //
+    // 主类在明文区(MANIFEST 的 Main-Class 直接指向它),一旦类文件被
+    // 畸形签名污染就是**启动即崩** —— UnsupportedClassVersionError 或
+    // ClassFormatError,而且报错信息完全看不出是被我们自己搞坏的。
+    //
+    // 它的名字随用户项目变,所以只能在这里动态拼接。
+    QString cfg = QString::fromUtf8(kAntiDecompileHocon);
+    QStringList exempts;
+    exempts << QStringLiteral("class{^top/h3k4/}");
+    if (!mainClass.trimmed().isEmpty()) {
+        // 内部名:点换斜杠。正则里的元字符极少出现在包名里,但仍转义。
+        QString inner = mainClass.trimmed();
+        inner.replace(QLatin1Char('.'), QLatin1Char('/'));
+        QString escaped;
+        for (const QChar c : inner) {
+            if (QStringLiteral(".^$|()[]{}*+?\\").contains(c)) {
+                escaped += QLatin1Char('\\');
+            }
+            escaped += c;
+        }
+        exempts << QStringLiteral("class{^%1$}").arg(escaped);
+    }
+    QStringList quoted;
+    for (const QString &e : exempts) {
+        quoted << QStringLiteral("    \"%1\"").arg(e);
+    }
+    cfg = QStringLiteral("defaults {\n  exempt = [\n%1\n  ]\n}\n\n")
+                  .arg(quoted.join(QStringLiteral(",\n")))
+          + cfg;
+    if (!writeFile(cfgPath, cfg, errorMessage)) {
+        return false;
+    }
+
+    const QString outTmp = jarPath + QStringLiteral(".antidec");
+
+    QStringList args;
+    args << QStringLiteral("-jar") << config.antiDecompileJar
+         << QStringLiteral("-i") << jarPath
+         << QStringLiteral("-o") << outTmp
+         << QStringLiteral("-c") << cfgPath
+         // 不要 mapping:本步不改名,生成了也没用
+         << QStringLiteral("-M")
+         << QStringLiteral("-q");
+
+    QString toolError;
+    if (!runTool(config.javaExe, args, QFileInfo(jarPath).absolutePath(), toolError)) {
+        errorMessage = QStringLiteral("nullfuscator 执行失败:%1").arg(toolError);
+        QFile::remove(outTmp);
+        return false;
+    }
+    if (!QFileInfo::exists(outTmp) || QFileInfo(outTmp).size() <= 0) {
+        errorMessage = QStringLiteral("nullfuscator 未产出文件:%1").arg(outTmp);
+        QFile::remove(outTmp);
+        return false;
+    }
+    if (!QFile::remove(jarPath) || !QFile::rename(outTmp, jarPath)) {
+        errorMessage = QStringLiteral("无法用处理结果替换原 JAR:%1").arg(jarPath);
+        QFile::remove(outTmp);
+        return false;
+    }
+    emit log(QStringLiteral("反编译器对抗已应用(畸形签名 + 未知属性,运行时零开销)"));
     return true;
 }
 
