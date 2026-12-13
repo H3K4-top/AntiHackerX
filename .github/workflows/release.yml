@@ -76,6 +76,38 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 安装构建工具
+        run: |
+          set -eu
+          # 本 job 用到的外部命令:curl / tar / strip / g++ / zip / unzip。
+          #
+          # ubuntu-22.04 的官方镜像里这些都齐,但**不能依赖这一点**:
+          #  · 自定义 runner、精简镜像、自建容器常常只留最基本的工具;
+          #  · 少一个包就整个 job 失败,而补上它们的成本几乎为零。
+          #
+          # strip 来自 binutils,g++ 来自 g++,xz-utils 提供 tar 解 .tar.xz
+          # 的支持(tar 本身在 coreutils/util-linux 里,但 xz 解码要 xz-utils)。
+          missing=""
+          for c in curl tar strip g++ zip unzip; do
+            command -v "$c" >/dev/null 2>&1 || missing="$missing $c"
+          done
+          if [ -n "$missing" ]; then
+            echo "缺少命令:$missing,开始安装"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              curl tar xz-utils binutils g++ zip unzip
+          else
+            echo "构建工具已齐备"
+          fi
+          # 装完再验一遍:上面按"命令名"判断,而 g++ 的包名与命令名对得上、
+          # strip 来自 binutils —— 都对,但显式确认输出更利于排查。
+          curl --version | head -1
+          tar --version | head -1
+          strip --version | head -1
+          g++ --version | head -1
+          zip --version | head -2
+          unzip -v | head -1
+
       - name: 下载 LLVM 17 发行包
         run: |
           set -eu
