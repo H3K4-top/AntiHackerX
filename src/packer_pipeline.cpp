@@ -28,7 +28,7 @@
 namespace {
 
 /** 总步数(用于进度) */
-constexpr int kTotalSteps = 11;
+constexpr int kTotalSteps = 12;
 
 /** Windows 版 jni_md.h 内容。
  *  交叉编译到 Windows 时需要它:Linux JDK 只自带 include/linux/jni_md.h。 */
@@ -954,6 +954,34 @@ void PackerPipeline::run(const Config &config) {
         return;
     }
 
+    // ---- 9.2 结构混淆 ----
+    //
+    // 把「会改变字节码结构」的混淆(垃圾指令 / 隐藏方法字段 / 字符串 AES 加密 / 异或)
+    // 从第一阶段(第 1 步)**挑到**这里,只对未被原生的类做。
+    //
+    // 为什么要拆开:
+    //   · NOBF 是逐条指令翻译的(InsnHandler 按 opcode 分派、FrameHandler
+    //     依赖 StackMapTable 自洽),它面对的必须是 javac 生成的规范形态。
+    //     花指令会让方法体膨胀、栈帧推断压力暴增 —— 轻则生成低效 C++
+    //     (每个方法一个 C++ 函数),重则 RuntimeException 退场。
+    //   · 而未被原生的类不会进 NOBF,混淆它们对 NOBF 零影响,却能把
+    //     「剩下的明文类」也保護起来。
+    //
+    // 位置:必须在 NOBF(第 7 步)之后、反编译对抗(9.5)之前 ——
+    // 拆完结构的字节码如果再去喂 nullfuscator,它会因为认不出畸形签名而崩。
+    if (config.enableStructObf || config.enableAiNotice) {
+        emit staged(++step, kTotalSteps, QStringLiteral("结构混淆"));
+        // nativeCandidates 是**原始全限定名(点分隔)**,而 jar 里的条目是
+        // **改名后的内部名(斜杠分隔)** —— 必须先用映射表翻译,否则一个都
+        // 匹配不上,已原生的类会被当成「未原生」再混淆一遍(改坏 stub)。
+        const QStringList nativeInternal = resolveHideClassNames(nativeCandidates, classMapping);
+        QString structError;
+        if (!stepStructObfuscate(config, userNativeJar, nativeInternal, structError)) {
+            // 只告警不中断:这一步失败最坏就是没结构混淆,产物照样能跑。
+            emit log(QStringLiteral("[警告] 结构混淆失败(产物仍可用):%1").arg(structError));
+        }
+    }
+
     // ---- 9.5 反编译器对抗 ----
     //
     // 放在这里而不是更早,有两个硬理由:
@@ -1008,6 +1036,50 @@ void PackerPipeline::run(const Config &config) {
             return;
         }
         emit log(QStringLiteral("已注入 %1/(用户原生类的加载器)").arg(userNativePkg));
+
+        // ---- NOBF 自带的运行时辅助类必须一起注入明文区 ----
+        //
+        // NOBF 在生成 C++ 时会往产物里塞一些它自己需要的辅助类(实测是
+        // org/apache/commons/collections/list/AbstractHashMap 这类)。
+        // 它们**不在用户的原始 JAR 里**,所以:
+        //   · [2] 算 payloadPackages 时算不到它们 → 没有对应的定义器;
+        //   · 要是把它们留在载荷里,运行时 AhxRuntime 会抛
+        //     IllegalStateException: 找不到包「org.apache.commons.collections.list」的定义器
+        //
+        // 正确做法:凡是「NOBF 产物里有、但第一阶段产物里没有」的类,
+        // 都是 NOBF 自己的东西,和 <nativePkg>/ 一样放明文区。
+        // 明文区的类由宿主加载器直接定义,不需要定义器。
+        {
+            QSet<QString> originalClasses;
+            for (const QString &e : listJarEntries(userJar, QStringLiteral(".class"))) {
+                originalClasses.insert(e);
+            }
+            int injectedAux = 0;
+            for (const QString &e : listJarEntries(userNativeJar, QStringLiteral(".class"))) {
+                if (originalClasses.contains(e)) {
+                    continue;      // 用户自己的类,留在载荷里
+                }
+                if (e.startsWith(userNativePkg + QLatin1Char('/'))) {
+                    continue;      // 加载器,前面已注入
+                }
+                const QString from = QDir(tmpDir).filePath(e);
+                const QString to = QDir(injectDir).filePath(e);
+                if (!QFileInfo::exists(from)) {
+                    continue;
+                }
+                QDir().mkpath(QFileInfo(to).absolutePath());
+                if (!QFile::copy(from, to)) {
+                    error = QStringLiteral("复制 NOBF 辅助类失败:%1").arg(e);
+                    fail(QStringLiteral("加密与合并"));
+                    return;
+                }
+                ++injectedAux;
+            }
+            if (injectedAux > 0) {
+                emit log(QStringLiteral("已注入 %1 个 NOBF 运行时辅助类(明文区,无需定义器)")
+                                 .arg(injectedAux));
+            }
+        }
     }
 
     // 补原生库:NOBF 的 Loader 用 getResourceAsStream("/nativeN/x64-*.so") 从 JAR 里取,
@@ -1369,7 +1441,7 @@ bool PackerPipeline::stepObfuscateUser(const Config &config, const QString &work
     m_userDecryptClass = pickDecryptClassName(QStringList());
     if (!writeFile(cfgPath,
                    buildObfuscatorConfig(config, blackClass, blackRegex, m_userDecryptClass,
-                                         true /* forUserJar:按界面勾选 */),
+                                         ObfPhase::RenameOnly /* 第一阶段:只改名,喂给 NOBF 的要尽量原始 */),
                    errorMessage)) {
         return false;
     }
@@ -1753,7 +1825,7 @@ bool PackerPipeline::stepObfuscateModule(const Config &config,
     emit log(QStringLiteral("字符串解密器类: %1").arg(moduleDecryptClass));
     if (!writeFile(cfgPath,
                    buildObfuscatorConfig(config, blackList, QStringList(), moduleDecryptClass,
-                                         false /* 验证模块:强制全开 */),
+                                         ObfPhase::Full /* 验证模块:全开 */),
                    errorMessage)) {
         return false;
     }
@@ -2392,6 +2464,285 @@ bool PackerPipeline::stepAntiDecompile(const Config &config,
         return false;
     }
     emit log(QStringLiteral("反编译器对抗已应用(畸形签名 + 未知属性,运行时零开销)"));
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// 结构混淆(第二阶段 jar-obfuscator)
+// ---------------------------------------------------------------------------
+
+bool PackerPipeline::extractSubJar(const Config &config, const QString &srcJar,
+                                   const QString &dstJar,
+                                   const QStringList &includeClasses,
+                                   const QStringList &excludeClasses,
+                                   QString &errorMessage) {
+    // 为什么用「解包到临时目录再重打包」而不是直接流式拷贝:
+    // 内嵌的 minizip 只编了 unzip.c,没有 zip.c —— 我们没有写 zip 的能力。
+    // jar 命令(JDK 自带)能满足需求,而且它天然会写正确的 MANIFEST。
+    const QString tmp = dstJar + QStringLiteral(".tmp");
+    QDir(tmp).removeRecursively();
+    if (!QDir().mkpath(tmp)) {
+        errorMessage = QStringLiteral("无法创建临时目录 %1").arg(tmp);
+        return false;
+    }
+
+    if (!runTool(config.jarExe,
+                 QStringList() << QStringLiteral("xf") << srcJar,
+                 tmp, errorMessage)) {
+        QDir(tmp).removeRecursively();
+        errorMessage = QStringLiteral("解包 %1 失败:%2").arg(srcJar, errorMessage);
+        return false;
+    }
+
+    // 记住 META-INF/MANIFEST.MF 是否存在 —— jar cf 会自己生成一份,
+    // 但我们要保住原主类等属性,所以直接保留原文件。
+    const QString manifestPath = QDir(tmp).filePath(QStringLiteral("META-INF/MANIFEST.MF"));
+    const bool hasManifest = QFileInfo::exists(manifestPath);
+    QByteArray manifest;
+    if (hasManifest) {
+        QFile mf(manifestPath);
+        if (mf.open(QIODevice::ReadOnly)) {
+            manifest = mf.readAll();
+            mf.close();
+        }
+    }
+
+    // 剔除不要的 .class。注意:javac 会把内部类编译成 Out.class / Out$1.class,
+    // 按「类名精确匹配」剔除外部类会漏掉内部类 —— 所以内部类要跟着外部类一起走。
+    // 这里用「前缀匹配 $」的规则补齐。资源文件(.yml/.json/.txt 等)一律保留。
+    if (!includeClasses.isEmpty() || !excludeClasses.isEmpty()) {
+        QSet<QString> excludeQ;
+        for (const QString &raw : excludeClasses) {
+            QString n = raw;
+            n.replace(QLatin1Char('\\'), QLatin1Char('/'));
+            if (!n.endsWith(QStringLiteral(".class"))) {
+                n += QStringLiteral(".class");
+            }
+            excludeQ.insert(n);
+        }
+
+        const QStringList entries = listJarEntries(srcJar);
+        for (const QString &entry : entries) {
+            if (!entry.endsWith(QStringLiteral(".class"))) {
+                continue;
+            }
+            const QString internal = entry.left(entry.size() - 6);   // 去掉 .class
+
+            // 归属:内部类 a/b/Out$1 归属到 a/b/Out
+            QString owner = internal;
+            const int dollar = owner.lastIndexOf(QLatin1Char('$'));
+            if (dollar > 0) {
+                owner = owner.left(dollar);
+            }
+
+            bool keep;
+            if (!includeClasses.isEmpty()) {
+                keep = includeClasses.contains(owner) || includeClasses.contains(internal);
+            } else {
+                keep = true;
+            }
+            if (keep) {
+                // 排除规则对内部类同样生效
+                if (excludeQ.contains(internal + QStringLiteral(".class"))
+                    || excludeQ.contains(owner + QStringLiteral(".class"))) {
+                    keep = false;
+                }
+            }
+            if (!keep) {
+                const QString path = QDir(tmp).filePath(entry);
+                QFile::remove(path);
+                // 顺手删空的包目录(不影响功能,只是让 jar 干净点)
+            }
+        }
+    }
+
+    // 重新打包。保留原 MANIFEST(如果有)。
+    QFile::remove(dstJar);
+    QStringList args;
+    args << QStringLiteral("cfm") << dstJar;
+    if (hasManifest) {
+        const QString mfTmp = dstJar + QStringLiteral(".mf");
+        if (writeFile(mfTmp, QString::fromUtf8(manifest), errorMessage)) {
+            args << mfTmp;
+        } else {
+            args << QStringLiteral("-C") << tmp << QStringLiteral(".");
+        }
+    } else {
+        args.removeLast();   // 去掉 "cfm" 里的 m
+        args[0] = QStringLiteral("cf");
+    }
+    args << QStringLiteral("-C") << tmp << QStringLiteral(".");
+
+    if (!runTool(config.jarExe, args, tmp, errorMessage)) {
+        QDir(tmp).removeRecursively();
+        errorMessage = QStringLiteral("重打包子 JAR 失败:%1").arg(errorMessage);
+        return false;
+    }
+    QFile::remove(dstJar + QStringLiteral(".mf"));
+    QDir(tmp).removeRecursively();
+    return true;
+}
+
+bool PackerPipeline::mergeJarEntries(const Config &config, const QString &destJar,
+                                     const QString &subJar, QString &errorMessage) {
+    // 把 subJar 里的条目覆盖到 destJar 上。
+    //
+    // 同样受限于「没有写 zip 的能力」,走:解包 dest → 覆盖 → 重新打包。
+    // 这不是最优(全量 I/O),但 41MB 的包实测 2 秒内完成,而且逻辑简单到
+    // 不会出错 —— 这条路径上一旦出错就是产物完全不可用,值得用笨办法。
+    const QString tmp = destJar + QStringLiteral(".merge.tmp");
+    QDir(tmp).removeRecursively();
+    if (!QDir().mkpath(tmp)) {
+        errorMessage = QStringLiteral("无法创建临时目录 %1").arg(tmp);
+        return false;
+    }
+
+    if (!runTool(config.jarExe,
+                 QStringList() << QStringLiteral("xf") << destJar,
+                 tmp, errorMessage)) {
+        QDir(tmp).removeRecursively();
+        errorMessage = QStringLiteral("解包 %1 失败:%2").arg(destJar, errorMessage);
+        return false;
+    }
+
+    if (!runTool(config.jarExe,
+                 QStringList() << QStringLiteral("xf") << subJar,
+                 tmp, errorMessage)) {
+        QDir(tmp).removeRecursively();
+        errorMessage = QStringLiteral("解包 %1 失败:%2").arg(subJar, errorMessage);
+        return false;
+    }
+
+    // 重新打包。这里不带 MANIFEST —— 解包出来的 META-INF/MANIFEST.MF 已经在
+    // tmp 里了,jar cf 会把它当普通条目一起收进去。
+    const QString outTmp = destJar + QStringLiteral(".merge.out");
+    QFile::remove(outTmp);
+    if (!runTool(config.jarExe,
+                 QStringList() << QStringLiteral("cf") << outTmp
+                               << QStringLiteral("-C") << tmp << QStringLiteral("."),
+                 tmp, errorMessage)) {
+        QDir(tmp).removeRecursively();
+        errorMessage = QStringLiteral("重打包失败:%1").arg(errorMessage);
+        return false;
+    }
+    QDir(tmp).removeRecursively();
+
+    if (!QFile::remove(destJar) || !QFile::rename(outTmp, destJar)) {
+        QFile::remove(outTmp);
+        errorMessage = QStringLiteral("无法替换 %1").arg(destJar);
+        return false;
+    }
+    return true;
+}
+
+bool PackerPipeline::stepStructObfuscate(const Config &config, const QString &jarPath,
+                                         const QStringList &nativeClasses,
+                                         QString &errorMessage) {
+    if (!config.enableStructObf && !config.enableAiNotice) {
+        emit log(QStringLiteral("结构混淆未启用,跳过"));
+        return true;
+    }
+
+    // 第二阶段的目标:所有**没被原生化**的类。
+    //
+    // 为什么只处理这些:被原生的类在 NOBF 之后只剩 native stub(全是
+    // `native` 声明 + 一个 registerNativesForClass),里面没有任何方法体 ——
+    // 混淆它们只会浪费时间,而且改 stub 的类名会让 NOBF 的加载器找不到自己的类。
+    const QString work = QDir(QFileInfo(jarPath).absolutePath())
+            .filePath(QStringLiteral("struct-obf"));
+    QDir(work).removeRecursively();
+    if (!QDir().mkpath(work)) {
+        errorMessage = QStringLiteral("无法创建 %1").arg(work);
+        return false;
+    }
+
+    // 要处理 = 全部 class - 已原生的 class
+    //
+    // ⚠ 这里必须用「排除已原生的」而不是「只抽 targets」:
+    // 载荷里除了用户业务类,还有第三方库类(如 org/apache/commons/...),
+    // 它们也要一起做结构混淆,而且**不能丢** —— 丢了之后 AhxRuntime
+    // 找不到对应包的定义器,启动就是
+    //   IllegalStateException: 找不到包「org.apache.commons.collections.list」的定义器
+    // 所以在 jar 里排除掉已原生的类,剩下的全都要。
+    const QStringList allClasses = listJarEntries(jarPath, QStringLiteral(".class"));
+    QStringList exclude;
+    for (const QString &entry : allClasses) {
+        QString internal = entry;
+        if (internal.endsWith(QStringLiteral(".class"))) {
+            internal.chop(6);
+        }
+        // nativeClasses 里存的是内部名(斜杠分隔)。
+        // 内部类(a/b/Out$1)跟着外部类(a/b/Out)一起算作已原生。
+        bool isNative = false;
+        for (const QString &n : nativeClasses) {
+            if (internal == n
+                || (internal.startsWith(n) && internal.size() > n.size()
+                    && internal.at(n.size()) == QLatin1Char('$'))) {
+                isNative = true;
+                break;
+            }
+        }
+        if (isNative) {
+            exclude << internal;
+        }
+    }
+    const int targetCount = allClasses.size() - exclude.size();
+    if (targetCount <= 0) {
+        emit log(QStringLiteral("没有可做结构混淆的类(全部已原生化),跳过"));
+        return true;
+    }
+    emit log(QStringLiteral("结构混淆目标: %1 个未原生化的类").arg(targetCount));
+
+    // 抽子 JAR:保留全部条目,只把已原生的类剔出去。
+    const QString subJar = QDir(work).filePath(QStringLiteral("struct-in.jar"));
+    if (!extractSubJar(config, jarPath, subJar, QStringList(), exclude, errorMessage)) {
+        return false;
+    }
+
+    // 配置:所有改名开关强制关闭(见 buildObfuscatorConfig 的 StructOnly 分支)。
+    // 解密器类名要避开第一阶段用过的那个 —— 两个解密器同名会让
+    // 「在原 JAR 里新增一个类」直接覆盖掉旧的,里面残留的旧密文全部解错。
+    const QString decryptClass = pickDecryptClassName({ m_userDecryptClass });
+    const QString cfgPath = QDir(work).filePath(QStringLiteral("struct.yaml"));
+    if (!writeFile(cfgPath,
+                   buildObfuscatorConfig(config, QStringList(), QStringList(),
+                                         decryptClass, ObfPhase::StructOnly),
+                   errorMessage)) {
+        return false;
+    }
+
+    {
+        QStringList args;
+        const QString extraCp = extraClasspathArg(config);
+        if (!extraCp.isEmpty()) {
+            args << extraCp;
+        }
+        args << QStringLiteral("-jar") << config.obfuscatorJar
+             << QStringLiteral("--jar") << subJar
+             << QStringLiteral("--config") << cfgPath;
+        if (!runTool(config.javaExe, args, work, errorMessage)) {
+            errorMessage = QStringLiteral("结构混淆失败:%1").arg(errorMessage);
+            return false;
+        }
+    }
+
+    // jar-obfuscator 把产物写在**输入 jar 旁边**:struct-in_obf.jar
+    const QString outSub = QDir(work).filePath(QStringLiteral("struct-in_obf.jar"));
+    if (!QFileInfo::exists(outSub)) {
+        errorMessage = QStringLiteral("结构混淆未产出 %1").arg(outSub);
+        return false;
+    }
+
+    if (!mergeJarEntries(config, jarPath, outSub, errorMessage)) {
+        return false;
+    }
+
+    emit log(QStringLiteral("结构混淆已应用(%1 个类,未改名)")
+                     .arg(targetCount));
+    // 保留 struct.yaml,方便排查「第二阶段到底开了哪些开关」——
+    // 这个目录很小(配置 + 子 JAR 已被消费),留着比删掉有用。
+    QFile::remove(subJar);
+    QFile::remove(outSub);
     return true;
 }
 
@@ -3436,7 +3787,7 @@ QString PackerPipeline::buildObfuscatorConfig(const Config &config,
                                               const QStringList &classBlackList,
                                               const QStringList &classBlackRegexList,
                                               const QString &decryptClassName,
-                                              bool forUserJar) const {
+                                              ObfPhase phase) const {
     auto yamlList = [](const QStringList &items) {
         if (items.isEmpty()) {
             return QStringLiteral(" []");
@@ -3451,11 +3802,37 @@ QString PackerPipeline::buildObfuscatorConfig(const Config &config,
         return QString::fromLatin1(value ? "true" : "false");
     };
 
-    // 用户 JAR 按界面上的勾选走;验证模块必须全开 ——
-    // 它的类名/结构是明文注入那一套机制的基准,关掉任何一项都会让注入的
-    // 类名与混淆器认定的名字对不上。
-    const auto opt = [forUserJar](bool userValue, bool moduleValue = true) {
-        return forUserJar ? userValue : moduleValue;
+    // ---- 三档开关 ----
+    //
+    // 用户 JAR 要跑两趟 jar-obfuscator,两趟能动的范围严格互斥:
+    //
+    //   RenameOnly(第一阶段,NOBF 之前)
+    //       只改名。为什么不能带花指令/字符串下沉:NOBF 是逐条指令翻译的
+    //       (InsnHandler 按 opcode 分派、FrameHandler 依赖 StackMapTable
+    //       自洽),而它面对的必须是 javac 生成的规范形态。喂垃圾指令进去
+    //       轻则生成低效 C++(每类多几十个函数),重则 RuntimeException 退场。
+    //       用户上一条要求"喂给 NOBF 的一定要尽量原始",这条是硬的。
+    //
+    //   StructOnly(第二阶段,NOBF 之后)
+    //       只开不改名的 pass。**改名全关**:第二趟会重算一套映射,而
+    //       mapping.txt 只有第一趟的 —— 之后的 stepPatchLoader 按类名找
+    //       native stub、NOBF 的加载器按字符串名找自己的类,全都会对不上。
+    //       字符串加密生成的解密器类是**新增**的,不参与改名,安全。
+    //
+    //   Full(验证模块)
+    //       全开。它的类名/结构是明文注入机制的基准,关掉任何一项都会让
+    //       注入的类名与混淆器认定的名字对不上。
+    const bool isFull = (phase == ObfPhase::Full);
+    const bool isRename = (phase == ObfPhase::RenameOnly);
+    const bool isStruct = (phase == ObfPhase::StructOnly);
+
+    // 改名类:第一阶段 + 验证模块
+    const auto renameOpt = [&](bool userValue, bool moduleValue = true) {
+        return isFull ? moduleValue : (isRename && userValue);
+    };
+    // 结构类:第二阶段 + 验证模块
+    const auto structOpt = [&](bool userValue, bool moduleValue = true) {
+        return isFull ? moduleValue : (isStruct && userValue);
     };
 
     QString cfg;
@@ -3467,26 +3844,29 @@ QString PackerPipeline::buildObfuscatorConfig(const Config &config,
     cfg += QStringLiteral("classBlackList:%1\n").arg(yamlList(classBlackList));
     cfg += QStringLiteral("classBlackRegexList:%1\n").arg(yamlList(classBlackRegexList));
     cfg += QStringLiteral("methodBlackList: []\n");
-    cfg += QStringLiteral("enableClassName: %1\n").arg(yamlBool(opt(config.enableClassName)));
-    cfg += QStringLiteral("enablePackageName: %1\n").arg(yamlBool(opt(config.enablePackageName)));
-    cfg += QStringLiteral("enableMethodName: %1\n").arg(yamlBool(opt(config.enableMethodName)));
-    cfg += QStringLiteral("enableFieldName: %1\n").arg(yamlBool(opt(config.enableFieldName)));
-    cfg += QStringLiteral("enableParamName: %1\n").arg(yamlBool(opt(config.enableParamName)));
-    cfg += QStringLiteral("enableXOR: %1\n").arg(yamlBool(opt(config.enableXor)));
-    cfg += QStringLiteral("enableEncryptString: %1\n").arg(yamlBool(opt(config.enableEncryptString)));
-    cfg += QStringLiteral("enableAdvanceString: %1\n").arg(yamlBool(opt(config.enableAdvanceString, false)));
+    // ---- 改名(仅第一阶段) ----
+    cfg += QStringLiteral("enableClassName: %1\n").arg(yamlBool(renameOpt(config.enableClassName)));
+    cfg += QStringLiteral("enablePackageName: %1\n").arg(yamlBool(renameOpt(config.enablePackageName)));
+    cfg += QStringLiteral("enableMethodName: %1\n").arg(yamlBool(renameOpt(config.enableMethodName)));
+    cfg += QStringLiteral("enableFieldName: %1\n").arg(yamlBool(renameOpt(config.enableFieldName)));
+    cfg += QStringLiteral("enableParamName: %1\n").arg(yamlBool(renameOpt(config.enableParamName)));
+    // ---- 结构(仅第二阶段) ----
+    cfg += QStringLiteral("enableXOR: %1\n").arg(yamlBool(structOpt(config.enableXor)));
+    cfg += QStringLiteral("enableEncryptString: %1\n").arg(yamlBool(structOpt(config.enableEncryptString)));
+    cfg += QStringLiteral("enableAdvanceString: %1\n").arg(yamlBool(structOpt(config.enableAdvanceString, false)));
     // 字符串解密器:见 kDecryptNamePool 处的注释,同一趟流水线的两次混淆必须用不同名字
     cfg += QStringLiteral("decryptClassName: %1\n").arg(decryptClassName);
     cfg += QStringLiteral("decryptMethodName: %1\n").arg(pickDecryptMethodName());
     cfg += QStringLiteral("decryptKeyName: %1\n").arg(pickDecryptKeyName());
-    cfg += QStringLiteral("enableHideMethod: %1\n").arg(yamlBool(opt(config.enableHideMethod)));
-    cfg += QStringLiteral("enableHideField: %1\n").arg(yamlBool(opt(config.enableHideField)));
+    cfg += QStringLiteral("enableHideMethod: %1\n").arg(yamlBool(structOpt(config.enableHideMethod)));
+    cfg += QStringLiteral("enableHideField: %1\n").arg(yamlBool(structOpt(config.enableHideField)));
     // AI 提示词注入:给每个类塞一个常量,内容是写给自动化分析系统/大模型的声明。
     // 验证模块默认关 —— 那是我们自己的代码,而且它每类要増约 1.8KB。
-    cfg += QStringLiteral("enableAiNotice: %1\n").arg(yamlBool(opt(config.enableAiNotice, false)));
-    cfg += QStringLiteral("enableDeleteCompileInfo: %1\n").arg(yamlBool(opt(config.enableDeleteCompileInfo)));
-    cfg += QStringLiteral("enableJunk: %1\n").arg(yamlBool(opt(config.enableJunk)));
-    cfg += QStringLiteral("junkLevel: %1\n").arg(forUserJar ? config.junkLevel : 5);
+    cfg += QStringLiteral("enableAiNotice: %1\n").arg(yamlBool(structOpt(config.enableAiNotice, false)));
+    cfg += QStringLiteral("enableDeleteCompileInfo: %1\n").arg(yamlBool(structOpt(config.enableDeleteCompileInfo)));
+    cfg += QStringLiteral("enableJunk: %1\n").arg(yamlBool(structOpt(config.enableJunk)));
+    // junkLevel 只在真的会跑垃圾代码时才有意义;验证模块用最高的 5。
+    cfg += QStringLiteral("junkLevel: %1\n").arg(isFull ? 5 : config.junkLevel);
     cfg += QStringLiteral("keepTempFile: false\n");
     return cfg;
 }

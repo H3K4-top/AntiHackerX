@@ -124,6 +124,19 @@ public:
         /// 配置文件(anti-decompile.hocon)的落地路径
         QString antiDecompileConfig;
 
+        // ---- 结构混淆(第 9.7 步) ----
+        //
+        // 把「会改变字节码结构」的混淆(垃圾指令、隐藏方法/字段)从第一步
+        // 挪到 NOBF 之后,并且**只作用于没被原生化的类**。
+        //
+        // 为什么不能跟第一步一起做:NOBF 是逐条指令翻译的,它假设输入是
+        // javac 生成的规范形态 —— 垃圾指令破坏栈帧推断、隐藏方法要插反射
+        // 调用,都会让 NOBF 报错或生成低效 C++(见 InsnHandler / FrameHandler)。
+        //
+        // 为什么只对未原生化类做:被原生的类在 NOBF 之后只剩 native stub,
+        // 再混淆没有任何意义;而未原生化类的字节码才是真正暴露的。
+        bool enableStructObf = true;
+
         // 防护配置
         VerifyModule::Options verifyOptions;
 
@@ -307,6 +320,57 @@ private:
     bool stepAntiDecompile(const Config &config, const QString &jarPath,
                            const QString &mainClass, QString &errorMessage);
 
+    /** 结构混淆:对「未被原生化」的类做垃圾指令 / 隐藏方法字段的混淆。
+     *
+     *  <p><b>为什么需要单独一步</b>:这类混淆会改变字节码结构(插垃圾指令破坏
+     *  栈帧推断、插反射调用实现 hideMethod),而 native-obfuscator 是逐条指令
+     *  翻译的 —— 它的 LdcHandler / FrameHandler / InsnHandler 都假设输入是
+     *  javac 生成的规范形态,喂垃圾指令过去轻则生成低效 C++,重则直接抛
+     *  RuntimeException 退场。所以必须挪到 NOBF **之后**。</p>
+     *
+     *  <p><b>为什么只对未原生化类做</b>:被选中的类在 NOBF 之后只剩 native
+     *  stub(全是 {@code native} 声明 + 一个 registerNativesForClass),没有
+     *  方法体可混淆;真正暴露在外的是没被选中的类。</p>
+     *
+     *  <p><b>为什么不能再跑一遍完整混淆</b>:第二次跑会重新算一套类名映射,
+     *  而 {@code mapping.txt} 只有第一次的 —— 之后的步骤(stepPatchLoader 的
+     *  路径解析、native stub 的类名引用)全都会对不上。所以这一趟必须把
+     *  <b>所有改名开关关掉</b>(enableClassName / enablePackageName /
+     *  enableMethodName / enableFieldName / enableParamName 全 false),
+     *  只开 junk / hideMethod / hideField。</p>
+     *
+     *  <p>实现方式:把未原生化类抽成一个子 JAR → 对子 JAR 跑混淆 →
+     *  用混淆后的副本覆盖回主 JAR 里对应的条目。</p>
+     *
+     *  <p>这一步失败**不算致命** —— 最坏情况只是结构混淆没生效,产物照样能跑。</p>
+     *
+     *  @param jarPath         载荷源(已含 NOBF 的 native stub),原地改写
+     *  @param nativeClasses   已被原生化的类(内部名,斜杠分隔)。
+     *                         这些类保持在 JAR 里不动。
+     */
+    bool stepStructObfuscate(const Config &config, const QString &jarPath,
+                             const QStringList &nativeClasses,
+                             QString &errorMessage);
+
+    /** 从 JAR 里抽出满足条件的 .class,做成一个新 JAR。
+     *
+     *  @param includeClasses 要抽出的内部名(斜杠分隔);空 = 全部
+     *  @param excludeClasses 要排除的内部名;优先于 include
+     */
+    bool extractSubJar(const Config &config, const QString &srcJar,
+                       const QString &dstJar,
+                       const QStringList &includeClasses,
+                       const QStringList &excludeClasses,
+                       QString &errorMessage);
+
+    /** 用 subJar 里的条目覆盖 destJar 里的同名条目(不存在则追加)。
+     *
+     *  <p>jar 命令没有"更新单个条目"的能力,所以走:解包 dest → 覆盖 →
+     *  重新打包。目录结构(META-INF/MANIFEST.MF)必须保留。</p>
+     */
+    bool mergeJarEntries(const Config &config, const QString &destJar,
+                         const QString &subJar, QString &errorMessage);
+
     /** 并行把每个 .cpp 单独编成 .o。
      *
      *  <p>为什么不直接一条 `zig c++ a.cpp b.cpp ... -o lib.so`:那样 clang 在
@@ -346,11 +410,27 @@ private:
     bool runTool(const QString &program, const QStringList &args,
                  const QString &workDir, QString &errorMessage);
     bool writeFile(const QString &path, const QString &content, QString &errorMessage);
+
+    /** 生成 jar-obfuscator 的 YAML 配置。
+     *
+     *  @param phase 混淆阶段(决定哪些开关允许开):
+     *         - {@code RenameOnly}: 第一阶段,NOBF **之前**。只开四类改名
+     *           (类/包/方法/字段)。其余开关一律强制关掉 —— 因为 NOBF 是
+     *           逐条指令翻译的,它假设输入是 javac 生成的规范形态;花指令
+     *           会破坏栈帧推断,字符串下沉会改变 load 形态。
+     *         - {@code StructOnly}: 第二阶段,NOBF **之后**。只开不改名的
+     *           pass(垃圾/隐藏/字符串/异或/删调试信息)。**所有改名开关
+     *           强制关掉** —— 否则会重算一套新映射,mapping.txt 对不上,
+     *           stepPatchLoader 和 NOBF 的加载器都会崩。
+     *         - {@code Full}: 验证模块专用,全开。
+     */
+    enum class ObfPhase { RenameOnly, StructOnly, Full };
+
     QString buildObfuscatorConfig(const Config &config,
                                   const QStringList &classBlackList,
                                   const QStringList &classBlackRegexList,
                                   const QString &decryptClassName,
-                                  bool forUserJar) const;
+                                  ObfPhase phase) const;
 
     /** 把额外类路径递给混淆器:它靠这些 JAR 才能算出类型的公共父类。
      *
