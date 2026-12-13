@@ -25,7 +25,7 @@ AntiHackerX splits protection into three layers that can be combined freely:
 |---|---|---|
 | ① **Obfuscation** | Rename classes/packages/methods/fields/params, string encryption, integer XOR, junk code, hidden members | Meaningless names, diluted control flow |
 | ② **Encryption** | Every class AES-256-GCM encrypted into a single payload, decrypted at runtime and `defineClass`-ed into the **host class loader** | No readable classes in the JAR |
-| ③ **Native compilation** | Method bodies of selected classes transpiled to C++ and compiled into `.so` / `.dll` | Method bodies are machine code, not bytecode |
+| ③ **Native compilation** | Method bodies of selected classes transpiled to C++ and compiled into `.so` / `.dll` / `.dylib` | Method bodies are machine code, not bytecode |
 | ➕ **Hardening** | Anti-debug / anti-agent / tamper detection (ECDSA signature) / anti-VM / copyright notice | Dynamic analysis gets expensive too |
 
 ### Highlights
@@ -36,7 +36,7 @@ AntiHackerX splits protection into three layers that can be combined freely:
   loader**. No custom loader, so `plugin.yml`, reflection and
   `getClass().getClassLoader()` keep working normally.
 - 🛡️ **Native compilation** — method bodies are moved into a native library through
-  native-obfuscator, with **cross-compilation for both Linux and Windows**.
+  native-obfuscator, with **cross-compilation for Linux, Windows and macOS**.
 - 🧬 **Tamper detection** — every non-class entry in the artifact (`p.dat`, `*.so`, config
   files, `plugin.yml`) is covered by an ECDSA-P256 signature; any modification refuses to
   load. The public key lives in the native library, not in a Java constant.
@@ -68,7 +68,7 @@ flowchart LR
     A[Input JAR] --> B[1) jar-obfuscator<br/>bytecode obfuscation]
     B --> C[2) compile verifier module<br/>generate packing entry]
     C --> D[3) NOBF transpiles<br/>selected classes to C++]
-    D --> E[4) zig cross-compiles<br/>Linux + Windows]
+    D --> E[4) zig cross-compiles<br/>Linux + Windows + macOS]
     E --> F[5) remaining classes AES-encrypted<br/>into p.dat]
     F --> G[6) sign + assemble]
     G --> H[Packed artifact]
@@ -178,7 +178,13 @@ them by hand:
 
 > Because zig ships with the tool, you do **not** need GCC / Clang / CMake installed
 > system-wide, and you do **not** need Visual Studio. A single Linux machine produces both
-> `x64-linux.so` **and** `x64-windows.dll`, so one artifact serves both platforms.
+> `x64-linux.so` **and** `x64-windows.dll`, so one artifact serves multiple platforms.
+>
+> macOS needs neither a Mac nor Xcode: zig ships libSystem stubs and emits Mach-O
+> directly. Choosing "macOS" (or "All platforms") produces **both**
+> `arm64-macos.dylib` (Apple Silicon) and `x64-macos.dylib` (Intel) — both kinds of
+> Mac are common today, and shipping only one leaves the other half with an
+> `UnsatisfiedLinkError`.
 
 ### Network
 
@@ -287,7 +293,7 @@ To skip all of this, place `java/` and `libs/` next to the binary yourself.
 plugin.jar
 ├── <random.package>/          # random per artifact, so two packed plugins never collide
 │   ├── <random>.class        # loader
-│   └── x64-linux.so          # optionally x64-windows.dll (one artifact, both platforms)
+│   └── x64-linux.so          # optionally x64-windows.dll / *-macos.dylib
 ├── top/h3k4/
 │   ├── p.dat                 # all encrypted classes (AES-256-GCM)
 │   └── p.sig                 # tamper-detection signature (ECDSA-P256)
@@ -326,7 +332,7 @@ is packed in about a second.
 - ✅ Tamper detection: ECDSA-P256 signature over `p.dat` / `*.so` / `plugin.yml` and every
   other non-class entry
 - ✅ 13 obfuscation options, presets and a class-scanning GUI
-- ✅ Portable toolchain bootstrap + Linux/Windows cross-compilation
+- ✅ Portable toolchain bootstrap + Linux/Windows/macOS cross-compilation
 
 Outstanding work and known limitations live in [**TODO.md**](TODO.md) (the product roadmap).
 

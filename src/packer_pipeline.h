@@ -47,6 +47,13 @@ public:
     enum class Target {
         WindowsX64,
         LinuxX64,
+        /// macOS:同时产出 Intel(x86_64)与 Apple Silicon(arm64)两份 dylib。
+        ///
+        /// 为什么两份都要:NOBF 的加载器按 os.arch 选库
+        /// (aarch64 -> arm64,mac 其余 -> x86_64)。只出一份会让另一半
+        /// 架构的 Mac 用户直接加载失败 —— 而这两类机器现在都很多。
+        /// dylib 本身不大(实测 1.1MB),一起带上的代价很小。
+        MacOS,
         Both
     };
 

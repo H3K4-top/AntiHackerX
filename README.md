@@ -22,7 +22,7 @@ AntiHackerX 把防护拆成三层,可按需组合:
 |---|---|---|
 | ① **混淆** | 类/包/方法/字段/参数重命名、字符串加密、整型异或、垃圾代码、隐藏成员 | 名字无意义,控制流被稀释 |
 | ② **加密** | 全部类 AES-256-GCM 加密进单一载荷,运行时解密后 `defineClass` 进**宿主加载器** | JAR 里没有可读的类 |
-| ③ **原生化** | 关键类的方法体转译成 C++ 编进 `.so` / `.dll` | 方法体是机器码,不是字节码 |
+| ③ **原生化** | 关键类的方法体转译成 C++ 编进 `.so` / `.dll` / `.dylib` | 方法体是机器码,不是字节码 |
 | ➕ **加固** | 反调试 / 反 Agent / 反篡改(ECDSA 签名) / 反虚拟机 / 版权提示 | 动态分析也变贵 |
 
 ### 核心特性
@@ -30,7 +30,7 @@ AntiHackerX 把防护拆成三层,可按需组合:
 - 🔐 **类加密(不是混淆)**:整包类加密进 `p.dat`(AES-256-GCM,类名作为附加认证数据),
   运行时解密后由 `MethodHandles.Lookup#defineClass` 定义进**服务端自己的加载器** ——
   不换加载器,所以 `plugin.yml`、反射、`getClass().getClassLoader()` 全都照常工作
-- 🛡️ **原生化**:走 native-obfuscator 把方法体搬进原生库,同时**交叉编译 Linux + Windows**
+- 🛡️ **原生化**:走 native-obfuscator 把方法体搬进原生库,同时**交叉编译 Linux + Windows + macOS**
 - 🧬 **反篡改**:对产物里全部非类文件(`p.dat` / `*.so` / 配置文件 / `plugin.yml`)
   做 ECDSA-P256 签名校验,被改动就拒绝加载;公钥烧进原生库而非写在 Java 常量里
 - 🌐 **完整支持 Minecraft 服务端与模组**:自动识别 `plugin.yml`,处理 `JavaPlugin` 的单实例硬限制;
@@ -58,7 +58,7 @@ flowchart LR
     A[输入 JAR] --> B[1) jar-obfuscator 混淆]
     B --> C[2) 编译验证模块<br/>生成加壳入口]
     C --> D[3) NOBF 把关键类<br/>转译成 C++]
-    D --> E[4) zig 交叉编译<br/>Linux + Windows]
+    D --> E[4) zig 交叉编译<br/>Linux + Windows + macOS]
     E --> F[5) 其余类 AES 加密<br/>进 p.dat]
     F --> G[6) 签名 + 组装]
     G --> H[加壳产物]
@@ -162,7 +162,12 @@ AntiHackerX/
 
 > 因为有便携版 zig,你**不需要在系统里装 GCC / Clang / CMake**,
 > 也不需要装 Visual Studio —— 而且同一台 Linux 机器能直接产出
-> `x64-linux.so` **和** `x64-windows.dll`,一份产物双平台可用。
+> `x64-linux.so` **和** `x64-windows.dll`,一份产物多平台可用。
+>
+> macOS 也不需要 macOS 机器或 Xcode:zig 自带 libSystem 存根,能直接交叉编译
+> 出 Mach-O。选「macOS」或「全平台」时会**同时**产出 `arm64-macos.dylib`
+> (Apple Silicon)与 `x64-macos.dylib`(Intel)—— 两类 Mac 现在都很多,
+> 只出一份会让另一半用户直接 `UnsatisfiedLinkError`。
 
 ### 网络要求
 程序需要能访问 GitHub 与 ziglang.org(取依赖 Release、JDK、工具链)。
@@ -307,7 +312,7 @@ client.Launcher=true
 插件.jar
 ├── <随机包名>/            # 每份产物随机命名,避免两个加壳插件撞车
 │   ├── <随机名>.class    # 加载器
-│   └── x64-linux.so      # 可选:x64-windows.dll(同一份产物双平台)
+│   └── x64-linux.so      # 可选:x64-windows.dll / *-macos.dylib
 ├── top/h3k4/
 │   ├── p.dat             # 全部加密类(AES-256-GCM)
 │   └── p.sig             # 反篡改签名(ECDSA-P256)
@@ -344,7 +349,7 @@ Fabric 侧同样在**真实 mod** 上验证:Simple Voice Chat(含 Mixin 与自�
 - ✅ 产物命名每份随机(修复了两个加壳插件共存时 bootstrap 加载器 `LinkageError`)
 - ✅ 反篡改:ECDSA-P256 签名校验(`p.dat` / `*.so` / `plugin.yml` 等全部非类文件)
 - ✅ 13 项混淆选项 + 预设 + 类扫描 GUI
-- ✅ 便携工具链自举 + Linux/Windows 交叉编译
+- ✅ 便携工具链自举 + Linux/Windows/macOS 交叉编译
 
 待办与已知限制见 [**TODO.md**](TODO.md)(产品路线图)。
 

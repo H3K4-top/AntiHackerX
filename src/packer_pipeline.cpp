@@ -46,6 +46,36 @@ const char *const kWin32JniMd =
         "\n"
         "#endif\n";
 
+/** macOS 版 jni_md.h 内容。
+ *
+ *  交叉编译到 macOS 时需要它:Linux JDK 只自带 include/linux/jni_md.h,
+ *  而 macOS JDK 的对应文件叫 include/darwin/jni_md.h。
+ *
+ *  注意几处与 Linux 版的差异:
+ *   · JNIEXPORT 是 visibility("default") 而不是空 —— macOS 上默认可见性
+ *     受 -fvisibility 影响,不显式标 default 的话 JNI_OnLoad 可能被藏掉;
+ *   · JNICALL 必须展开成**空**(x86_64 与 arm64 macOS 都不用 stdcall);
+ *   · long 在 64 位 macOS 上是 64 位,所以 jlong 用 long(与 Linux 一致,
+ *     与 Windows 的 long long 不同)。
+ */
+const char *const kDarwinJniMd =
+        "#ifndef _JAVASOFT_JNI_MD_H_\n"
+        "#define _JAVASOFT_JNI_MD_H_\n"
+        "\n"
+        "#define JNIEXPORT __attribute__((visibility(\"default\")))\n"
+        "#define JNIIMPORT __attribute__((visibility(\"default\")))\n"
+        "#define JNICALL\n"
+        "\n"
+        "typedef int jint;\n"
+        "#ifdef _LP64\n"
+        "typedef long jlong;\n"
+        "#else\n"
+        "typedef long long jlong;\n"
+        "#endif\n"
+        "typedef signed char jbyte;\n"
+        "\n"
+        "#endif\n";
+
 /** 把内嵌资源释放成磁盘上的文件 */
 bool releaseResource(const QString &resourcePath, const QString &targetPath,
                      QString &errorMessage) {
@@ -1760,6 +1790,16 @@ bool PackerPipeline::stepBuildNative(const Config &config,
         return false;
     }
 
+    // macOS 同理:Linux JDK 没有 include/darwin/jni_md.h。
+    // 交叉编译到 darwin 时 zig 会去找 <jni>/darwin/jni_md.h,所以把目录
+    // 直接放在 _macjni/darwin/ 下,这样 -I _macjni 就能满足 jni.h 的相对包含。
+    const QString macJniDir = QDir(cppDir).filePath(QStringLiteral("_macjni"));
+    QDir().mkpath(macJniDir + QStringLiteral("/darwin"));
+    if (!writeFile(macJniDir + QStringLiteral("/darwin/jni_md.h"),
+                   QString::fromLatin1(kDarwinJniMd), errorMessage)) {
+        return false;
+    }
+
     // zig 自带的 C++ 标准库目录。用来把产物里的源码路径映射掉 ——
     // 不加映射的话 libc++ 头文件的绝对路径会以字符串常量留在 .rodata 里。
     // zig 可执行文件在 <root>/zig,这里的库目录是同级 lib/。
@@ -1793,12 +1833,59 @@ bool PackerPipeline::stepBuildNative(const Config &config,
             if (rel.startsWith(QStringLiteral("build/"))) {
                 continue;
             }
+            // 我们自己生成的 new/delete 替身在下面按目标平台单独追加,
+            // 这里必须排除 —— 否则一旦 cppDir 里残留了上一轮的文件
+            // (构建目录没清干净的极端情况),同一个文件会被收两次,
+            // 链接时报重复定义。
+            if (rel == QStringLiteral(".ahx-new-delete.cpp")) {
+                continue;
+            }
             sources << s;
         }
     }
     if (sources.isEmpty()) {
         errorMessage = QStringLiteral("在 %1 下没有找到任何 .cpp 源文件").arg(cppDir);
         return false;
+    }
+
+    // ---- macOS 专用的全局 new/delete 替身 ----
+    //
+    // 见下方 macos 分支的说明:不加这份实现的话,产物会导出 8 个
+    // operator new/delete,加载进 JVM 后会把整个进程的内存分配器换掉。
+    //
+    // 只在需要 mac 目标时才写出来,并且**在 sources 收集之后**写 ——
+    // 免得被其它平台的编译流程顺带编进去(那份 new/delete 在 Linux/Windows
+    // 上同样会覆盖 JVM 的分配器,只是没有 -fvisibility 配合,藏不住)。
+    QString macNewDeleteSrc;
+    if (config.target == Target::MacOS || config.target == Target::Both) {
+        macNewDeleteSrc = QDir(cppDir).filePath(QStringLiteral(".ahx-new-delete.cpp"));
+        static const char *const kNewDelete =
+                "// 全局 new/delete 替身(仅 macOS 产物使用)\n"
+                "//\n"
+                "// 为什么需要:libc++ 的 operator new/delete 带\n"
+                "// visibility(\"default\"),直接链进来会让 dylib 导出它们。加载进 JVM\n"
+                "// 后,进程里其它 C++ 组件的分配调用会被解析到这里 —— 等于给整个\n"
+                "// Java 进程换掉内存分配器。\n"
+                "//\n"
+                "// -fvisibility-global-new-delete-hidden 只对**本编译单元里定义的**\n"
+                "// new/delete 生效,改不动 zig 预置的 libc++,所以必须在这里补一份\n"
+                "// 自己的实现,由它顶替库里的那批。\n"
+                "#include <cstdlib>\n"
+                "#include <new>\n"
+                "\n"
+                "void *operator new(std::size_t n) {\n"
+                "    void *p = std::malloc(n ? n : 1);\n"
+                "    if (!p) throw std::bad_alloc();\n"
+                "    return p;\n"
+                "}\n"
+                "void *operator new[](std::size_t n) { return operator new(n); }\n"
+                "void operator delete(void *p) noexcept { std::free(p); }\n"
+                "void operator delete[](void *p) noexcept { std::free(p); }\n"
+                "void operator delete(void *p, std::size_t) noexcept { std::free(p); }\n"
+                "void operator delete[](void *p, std::size_t) noexcept { std::free(p); }\n";
+        if (!writeFile(macNewDeleteSrc, QString::fromLatin1(kNewDelete), errorMessage)) {
+            return false;
+        }
     }
 
     const QString jniInclude = config.javaHome + QStringLiteral("/include");
@@ -1854,9 +1941,28 @@ bool PackerPipeline::stepBuildNative(const Config &config,
     if (config.target == Target::LinuxX64 || config.target == Target::Both) {
         targets.append({ "x86_64-linux-gnu", QDir(cppDir).filePath(QStringLiteral("x64-linux.so")) });
     }
+    if (config.target == Target::MacOS || config.target == Target::Both) {
+        // 两份都要:Apple Silicon 与 Intel Mac 现在都在用。
+        //
+        // 文件名必须与**加载器**的拼法一致,否则运行时找不到库。加载器
+        // (NOBF 生成的模板)按 os.arch 取前缀:
+        //     x86_64 / amd64 -> "x64"
+        //     aarch64        -> "arm64"
+        //     arm            -> "arm32"
+        //   其余             -> "raw" + arch
+        // 再拼上 os 后缀 "macos.dylib",得到 <前缀>-macos.dylib。
+        //
+        // ⚠ 注意 Intel 那边是 **x64** 而不是 x86_64 —— Mac 上 JVM 报的
+        //   os.arch 就是 "x86_64",落在 case "x86_64" 上,前缀是 "x64"。
+        //   写成 x86_64-macos.dylib 的话 Apple Silicon 能用、Intel 直接
+        //   UnsatisfiedLinkError,而且只有在真 Intel 机器上才复现。
+        targets.append({ "aarch64-macos", QDir(cppDir).filePath(QStringLiteral("arm64-macos.dylib")) });
+        targets.append({ "x86_64-macos", QDir(cppDir).filePath(QStringLiteral("x64-macos.dylib")) });
+    }
 
     for (const TargetSpec &spec : targets) {
         const bool windows = QString::fromLatin1(spec.triple).contains(QStringLiteral("windows"));
+        const bool macos = QString::fromLatin1(spec.triple).contains(QStringLiteral("macos"));
 
         // 公共参数。-c 与输入/输出文件在编译和链接两趟里不一样。
         QStringList common;
@@ -1923,6 +2029,33 @@ bool PackerPipeline::stepBuildNative(const Config &config,
             common << QStringLiteral("-fvisibility=hidden")
                    << QStringLiteral("-fvisibility-from-dllstorageclass")
                    << QStringLiteral("-fvisibility-dllexport=hidden");
+        } else if (macos) {
+            // jni.h 里写的是 #include "jni_md.h"(带引号),编译器会先在
+            // jni.h 自己的目录里找,再按 -I 顺序找。所以这里直接给出
+            // 放着 jni_md.h 的那层目录 —— 而不是它的父目录。
+            common << QStringLiteral("-I") << macJniDir + QStringLiteral("/darwin");
+            // Mach-O 侧没有 version script,导出面靠下面两点收敛:
+            //   · 编译期 -fvisibility=hidden(默认全隐);
+            //   · JNIEXPORT 展开成 visibility("default")(见 kDarwinJniMd),
+            //     只有 JNI_OnLoad 带这个标记。
+            common << QStringLiteral("-fvisibility=hidden");
+            // ---- 把全局 new/delete 也藏起来 ----
+            //
+            // 只给 -fvisibility=hidden 是不够的:libc++ 的 new.cpp 把
+            // operator new/delete 标了 _LIBCPP_OVERRIDABLE_FUNC_VIS
+            // (= visibility("default")),实测产物照样导出这 8 个符号:
+            //     __Znwm __Znam __ZdlPv __ZdaPv (+4 个 align_val_t 版本)
+            //
+            // 它们比 libunwind 那批更危险:加载进 JVM 后,进程里**任何**
+            // 其它 C++ 组件的 new/delete 都会被解析到这份 dylib 上 ——
+            // 相当于给整个 Java 进程换掉了内存分配器。轻则内存统计错乱,
+            // 重则直接崩在别人家的代码里,而且极难定位。
+            //
+            // 解决办法是让这几个符号由**我们自己**定义,并给它们 hidden。
+            // -fvisibility-global-new-delete-hidden 只作用于"本编译单元里
+            // 定义的" new/delete,改不了 zig 预置的 libc++,所以必须配一份
+            // 自己的实现(见 ahx_new_delete.cpp)。
+            common << QStringLiteral("-fvisibility-global-new-delete-hidden");
         } else {
             common << QStringLiteral("-I") << jniInclude + QStringLiteral("/linux");
             // ELF 侧用 -fvisibility=hidden 就够了(导出再由 version script
@@ -1939,9 +2072,15 @@ bool PackerPipeline::stepBuildNative(const Config &config,
         // 拆开之后既能吃满多核,又能逐个文件报进度。
         const QString objDir = QDir(cppDir).filePath(
                 QStringLiteral("_obj_") + QString::fromLatin1(spec.triple).section(QLatin1Char('-'), 0, 0)
-                + QStringLiteral("_") + (windows ? QStringLiteral("win") : QStringLiteral("nix")));
+                + QStringLiteral("_") + (windows ? QStringLiteral("win")
+                                                 : (macos ? QStringLiteral("mac") : QStringLiteral("nix"))));
         QStringList objects;
-        if (!compileObjects(config, sources, common, objDir, label,
+        // macOS 追加那份 new/delete 替身(见上面 macos 分支的说明)。
+        QStringList targetSources = sources;
+        if (macos && !macNewDeleteSrc.isEmpty()) {
+            targetSources << macNewDeleteSrc;
+        }
+        if (!compileObjects(config, targetSources, common, objDir, label,
                             flatteningEnabled, cppDir, objects, errorMessage)) {
             return false;
         }
@@ -1978,6 +2117,20 @@ bool PackerPipeline::stepBuildNative(const Config &config,
                 emit log(QStringLiteral("[警告] 无法写入 .def,产物会导出多余符号:%1")
                                  .arg(errorMessage));
             }
+        } else if (macos) {
+            // Mach-O 的导出面已经在编译期用 -fvisibility=hidden 收敛掉了,
+            // 链接期只需要补一个 install_name —— 否则 dylib 里记录的
+            // 是自己构建时的**绝对输出路径**,等于把打包机的目录结构
+            // 写进产物(strings 一下就能看到)。
+            //
+            // @rpath 是 macOS 的惯例写法:实际加载路径由加载方决定,
+            // 而 NOBF 的加载器本来就用绝对路径 System.load,所以无影响。
+            linkArgs << QStringLiteral("-Wl,-install_name,@rpath/")
+                            + QFileInfo(spec.output).fileName();
+            // macOS 上未定义的符号默认是**链接错误**(与 Linux 的 -shared
+            // 行为不同)。JNI 的 JNIEnv_/jclass 方法都是运行期由 JVM 提供
+            // 的,必须显式允许动态查找,否则会报 undefined symbol。
+            linkArgs << QStringLiteral("-Wl,-undefined,dynamic_lookup");
         } else {
             const QString scriptPath =
                     QDir(cppDir).filePath(QStringLiteral(".ahx-exports.map"));
@@ -2020,7 +2173,11 @@ bool PackerPipeline::stepBuildNative(const Config &config,
         //   (PE 的 COFF 符号表由 lld-link 的 -s 处理,实测已生效)。
         //
         // 失败不算致命:产物已经能用,只是多带点信息。所以只记警告。
-        if (!windows) {
+        //
+        // macOS 也跳过:zig 的 objcopy 同样只认 ELF,而且 Mach-O 的符号表
+        // 是 dylib 导出表的一部分,强行 strip 风险大于收益 —— darwin 侧
+        // 靠链接期 -s + -g0 已经去掉了全部调试信息。
+        if (!windows && !macos) {
             const qint64 before = QFileInfo(spec.output).size();
             const QString stripped = spec.output + QStringLiteral(".stripped");
             QString stripError;
@@ -2287,7 +2444,8 @@ bool PackerPipeline::placeNativeLibs(const QString &cppDir,
                                      QString &errorMessage) {
     QDir().mkpath(destNativeDir);
     const QStringList libs = QDir(cppDir).entryList(
-            { QStringLiteral("*.so"), QStringLiteral("*.dll") }, QDir::Files);
+            { QStringLiteral("*.so"), QStringLiteral("*.dll"),
+              QStringLiteral("*.dylib") }, QDir::Files);
     if (libs.isEmpty()) {
         errorMessage = QStringLiteral("没有得到任何原生库(编译那步没产出?):%1").arg(cppDir);
         return false;

@@ -269,11 +269,14 @@ void MainWindow::createCentralWidget() {
     cmbTarget = new QComboBox(packGroup);
     cmbTarget->addItem(QStringLiteral("Windows x64(.dll)"));
     cmbTarget->addItem(QStringLiteral("Linux x64(.so)"));
-    cmbTarget->addItem(QStringLiteral("两者都产出"));
-    cmbTarget->setCurrentIndex(2);
+    cmbTarget->addItem(QStringLiteral("macOS(.dylib,含 arm64)"));
+    cmbTarget->addItem(QStringLiteral("全平台(推荐)"));
+    cmbTarget->setCurrentIndex(3);
     cmbTarget->setToolTip(
         "原生库要编成哪个平台的。只选一个能省一半编译时间;\n"
-        "两个都装进同一个 JAR,运行时按当前系统自动选。");
+        "多选的全装进同一个 JAR,运行时按当前系统自动选。\n\n"
+        "macOS 一份选项会同时产出 Intel(x86_64)与 Apple Silicon\n"
+        "(arm64)两个 dylib —— M 系和 Intel 的 Mac 用户都会有。");
     packLayout->addWidget(cmbTarget, 0, 1);
 
     packLayout->addWidget(new QLabel("产物:", packGroup), 0, 2);
@@ -398,10 +401,21 @@ void MainWindow::loadSettings() {
     // ---- 恢复上次的界面选择 ----
     QSettings settings;
     if (cmbTarget) {
-        const int target = settings.value("ui/targetPlatform", 2).toInt();
+        // ⚠ 这里存的是**下标**,而 2.2.0 在下标 2 插入了 macOS 选项 ——
+        // 老版本存下来的 2 当时表示"两者都产出",现在会被理解成"只要
+        // macOS"。为了不悄悄改变老用户的产物(他们下次打包会发现 Windows/
+        // Linux 的库没了,而在自己机器上未必立刻发现),记一个标记位:
+        // 标记存在说明这条配置是插入 macOS 之后写的,下标可以直接用;
+        // 不存在则说明是老配置,把 2 及之后的旧下标整体后移一位。
+        const bool layoutV2 = settings.value("ui/targetPlatformLayout", 1).toInt() >= 2;
+        int target = settings.value("ui/targetPlatform", 3).toInt();
+        if (!layoutV2 && target >= 2) {
+            ++target;
+        }
         if (target >= 0 && target < cmbTarget->count()) {
             cmbTarget->setCurrentIndex(target);
         }
+        settings.setValue("ui/targetPlatformLayout", 2);
     }
     if (chkAntiDebug)     chkAntiDebug->setChecked(settings.value("ui/antiDebug", true).toBool());
     if (chkAntiAgent)     chkAntiAgent->setChecked(settings.value("ui/antiAgent", true).toBool());
@@ -1626,9 +1640,10 @@ bool MainWindow::buildPipelineConfig(PackerPipeline::Config &config,
     // ahxPackerSrc 允许为空 —— 流水线会退回到内嵌资源
 
     // ---- 目标平台 ----
-    switch (cmbTarget ? cmbTarget->currentIndex() : 2) {
+    switch (cmbTarget ? cmbTarget->currentIndex() : 3) {
     case 0:  config.target = PackerPipeline::Target::WindowsX64; break;
     case 1:  config.target = PackerPipeline::Target::LinuxX64;   break;
+    case 2:  config.target = PackerPipeline::Target::MacOS;      break;
     default: config.target = PackerPipeline::Target::Both;       break;
     }
 

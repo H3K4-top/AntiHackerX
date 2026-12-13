@@ -3,6 +3,7 @@
 #include <QDateTime>
 #include <QRegularExpression>
 #include <QDir>
+#include <QDebug>
 #include <QFile>
 #include <QFileInfo>
 #include <QSettings>
@@ -16,6 +17,7 @@ namespace {
 /// ini 的 [section] 名。用中文分组名是想让模板读起来像文档;
 /// 但键名一律用英文 —— 中文键在 QSettings 里要转义,容易踩坑。
 const char *kGroupProtection = "protection";
+const char *kGroupTarget = "target";
 const char *kGroupClass = "class-handling";
 const char *kGroupMain = "main-class";
 const char *kGroupObf = "obfuscation";
@@ -79,6 +81,15 @@ QString Layout::templateText(const QString &inputJarName) {
       << "; 拦下(文件时间戳不会跟着变)。\n"
       << "timeLimit=\n"
       << "showCopyright=true       ; 启动时展示版权提示\n"
+      << "\n"
+      << "[" << kGroupTarget << "]\n"
+      << "; 原生库要编成哪些平台。多选的一起塞进同一个 JAR,运行时按系统自动选。\n"
+      << ";   all     —— Windows + Linux + macOS(推荐)\n"
+      << ";   windows —— Windows x64(.dll)\n"
+      << ";   linux   —— Linux x64(.so)\n"
+      << ";   macos   —— macOS,同时产出 Intel(x86_64)与 Apple Silicon(arm64)\n"
+      << ";             两个 dylib —— M 系和 Intel 的 Mac 用户都会有。\n"
+      << "platform=all\n"
       << "\n"
       << "[" << kGroupClass << "]\n"
       << "; 类的处理方式\n"
@@ -216,6 +227,30 @@ bool load(const QString &configPath, const QString &inputJar,
                 .toString()
                 .trimmed();
     };
+
+    // ---- 目标平台 ----
+    //
+    // 缺省是 all,与 GUI 的默认选项一致。写成不认识的值时也退回 all ——
+    // 宁可多产一份原生库,也不要因为拼错一个单词就少产一个平台的产物
+    // (那类问题只有拿到 Mac/Windows 用户报错时才会被发现)。
+    {
+        const QString platform =
+                text(kGroupTarget, "platform", QStringLiteral("all")).trimmed().toLower();
+        if (platform == QStringLiteral("windows") || platform == QStringLiteral("win")) {
+            config.target = PackerPipeline::Target::WindowsX64;
+        } else if (platform == QStringLiteral("linux")) {
+            config.target = PackerPipeline::Target::LinuxX64;
+        } else if (platform == QStringLiteral("macos") || platform == QStringLiteral("mac")
+                   || platform == QStringLiteral("darwin")) {
+            config.target = PackerPipeline::Target::MacOS;
+        } else {
+            if (platform != QStringLiteral("all") && !platform.isEmpty()) {
+                qWarning("配置里 platform=%s 不认识,按 all 处理",
+                         qPrintable(platform));
+            }
+            config.target = PackerPipeline::Target::Both;
+        }
+    }
 
     // ---- 防护 ----
     config.verifyOptions.antiDebug = boolean(kGroupProtection, "antiDebug", false);
