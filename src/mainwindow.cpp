@@ -998,9 +998,9 @@ QGroupBox *MainWindow::createPaperPluginGroup(QWidget *parent) {
             "只能提高绕过成本, 挡不住有针对性的逆向。");
     editTimeLimit = new QDateTimeEdit(QDateTime::currentDateTime().addDays(30),
                                       protectGroup);
-    // yy-MM-dd:界面要求只要年份后两位。内部仍然按完整日期计算(2000+yy),
-    // 所以 26-12-13 就是 2026-12-13,不存在世纪歧义。
-    editTimeLimit->setDisplayFormat("yy-MM-dd");
+    // yy-MM-dd HH:mm:年份只显后两位,但**精确到分**。
+    // 世纪歧义在取值时统一修正(见 currentVerifyOptions),不依赖控件的推断。
+    editTimeLimit->setDisplayFormat("yy-MM-dd HH:mm");
     editTimeLimit->setCalendarPopup(true);
     editTimeLimit->setEnabled(false);
     connect(chkTimeLimit, &QCheckBox::toggled, editTimeLimit,
@@ -1407,25 +1407,27 @@ VerifyModule::Options MainWindow::currentVerifyOptions() const {
     options.antiTamper = chkAntiTamper && chkAntiTamper->isChecked();
     options.antiVirtualMachine = chkAntiVmRun && chkAntiVmRun->isChecked();
     if (chkTimeLimit && chkTimeLimit->isChecked() && editTimeLimit) {
-        // 界面上只让选日期(yy-MM-dd),但"到期"的语义应该是**这一天结束时**
-        // 才失效,而不是当天 00:00 就失效 —— 否则用户选"今天"会立刻过期,
-        // 选明天会在明天零点整就挂,实际可用时间比预期少一整天。
-        // 所以取所选日期的 23:59:59.999。
+        // 界面上精确到分(yy-MM-dd HH:mm),所以直接用所选时刻,不再补到
+        // 当天最后一刻 —— 用户写了 18:30 就应该是 18:30 失效。
         //
-        // ⚠️ yy 的世纪歧义:控件内部存的 QDate 是完整的(选 2027 显示 "27"),
-        // 但**手动输入** "27-03-13" 时 Qt 按它自己的 100 年窗口推断,
+        // ⚠️ yy 的世纪歧义:控件内部存的 QDateTime 是完整的(选 2027 显示 "27"),
+        // 但**手动输入** "27-03-13 18:30" 时 Qt 按它自己的 100 年窗口推断,
         // 实测会解析成 1927。这里兜一层:只要结果早于当前时间、而把年份
         // 换成 2000+yy 之后是未来的,就当作本世纪。
-        QDate day = editTimeLimit->date();
-        if (day.isValid() && day < QDate::currentDate()) {
-            const QDate thisCentury(2000 + (day.year() % 100),
-                                    day.month(), day.day());
-            if (thisCentury.isValid() && thisCentury >= QDate::currentDate()) {
-                day = thisCentury;
+        QDateTime when = editTimeLimit->dateTime();
+        const QDateTime now = QDateTime::currentDateTime();
+        if (when.isValid() && when < now) {
+            const QDateTime thisCentury(QDate(2000 + (when.date().year() % 100),
+                                              when.date().month(),
+                                              when.date().day()),
+                                        when.time());
+            if (thisCentury.isValid() && thisCentury >= now) {
+                when = thisCentury;
             }
         }
-        const QDateTime endOfDay(day, QTime(23, 59, 59, 999));
-        options.timeLimitEpochMs = endOfDay.toMSecsSinceEpoch();
+        if (when.isValid()) {
+            options.timeLimitEpochMs = when.toMSecsSinceEpoch();
+        }
     }
     // 没建这个控件时默认开(版权提示是产品要求,默认打开)
     options.showCopyright = !chkCopyright || chkCopyright->isChecked();
