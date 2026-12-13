@@ -54,6 +54,33 @@ const char *kJarObfuscatorAsset = "jar-obfuscator-2.0.1-jar-with-dependencies.ja
 const char *kJarObfuscatorReleaseRoot =
     "https://github.com/H3K4-top/AntiHackerX/releases";
 
+/// 控制流平坦化工具链的资产名。
+///
+/// 里面是两样东西(打包成一个 zip,避免两次下载与两次失败重试):
+///   llvm17/opt        LLVM 17 的 opt(约 114MB,已 strip)
+///   AhxFlattening.so  平坦化 pass 插件(约 61KB)
+///
+/// <h3>为什么必须与 zig 的 LLVM 版本严格对应</h3>
+///
+/// zig 产出的 bitcode 是**带版本号**的二进制格式,低版本 LLVM 读不了高版本
+/// 写的东西。zig 0.12 内嵌 LLVM 17,所以这里必须是 LLVM 17 的 opt:
+///
+///   zig 0.12 (LLVM 17) → bitcode 格式 17 → opt-17 能读
+///   zig 0.16 (LLVM 21) → bitcode 格式 21 → opt-17 报
+///       Unknown attribute kind (102) (Producer: 'LLVM21.1.0'
+///                                      Reader: 'LLVM 17.0.6')
+///
+/// 换 zig 版本就得同步换这个包。
+const char *kFlatteningToolchainAsset = "ahx-flattening-llvm17.zip";
+
+/// 平坦化工具链的下载地址:与 jar-obfuscator 一样取"最新发行版"里的资产,
+/// 发新版本后这里不用改。
+QString flatteningToolchainLatestUrl() {
+    return QString("%1/latest/download/%2")
+        .arg(QString::fromLatin1(kJarObfuscatorReleaseRoot),
+             QString::fromLatin1(kFlatteningToolchainAsset));
+}
+
 /// ⚠️ GitHub 的下载路径有**两种形状,`latest` 的位置不一样**,极容易写错:
 ///
 ///   指定标签  : `<root>/download/<标签>/<资产名>`      例 .../download/v2.0.0/x.jar
@@ -349,6 +376,14 @@ QString RuntimeBootstrap::jarObfuscatorPathForRoot(const QString &root) {
                                + QString::fromLatin1(kJarObfuscatorAsset));
 }
 
+QString RuntimeBootstrap::flatteningToolchainPathForRoot(const QString &root) {
+    return QDir(root).filePath(QStringLiteral("libs/llvm17/opt"));
+}
+
+QString RuntimeBootstrap::flatteningPluginPathForRoot(const QString &root) {
+    return QDir(root).filePath(QStringLiteral("libs/AhxFlattening.so"));
+}
+
 QString RuntimeBootstrap::zigRootForRoot(const QString &root) {
     return QDir(root).filePath(QStringLiteral("libs/zig"));
 }
@@ -632,6 +667,11 @@ bool RuntimeBootstrap::ensureReady() {
     // 开发者往往直接用仓库里自己构建的那份,离线时更应该继续启动,
     // 真正缺它会在打包第一步给出明确报错。
     ensureJarObfuscator();
+
+    // 控制流平坦化工具链:同样是可选的。拿不到就在打包时跳过平坦化,
+    // 其余步骤(混淆/原生化/加密)照常跑。
+    ensureFlatteningToolchain();
+
     if (!ensureCppToolchain()) {
         return false;
     }
@@ -1296,6 +1336,102 @@ bool RuntimeBootstrap::refreshNativeObfuscator() {
 bool RuntimeBootstrap::ensureJarObfuscatorReady() {
     ensureRoot();
     return ensureJarObfuscator();
+}
+
+bool RuntimeBootstrap::ensureFlatteningToolchain() {
+    ensureRoot();
+
+    const QString optPath = flatteningToolchainPathForRoot(m_root);
+    const QString pluginPath = flatteningPluginPathForRoot(m_root);
+
+    // 两个文件都在才算就绪。插件很小,但 opt 有 114MB,所以**不能**用
+    // "大小 > 0" 判断 —— 下载中断会留下半截文件,那种文件存在却跑不了,
+    // 而且下次启动会被当成"已就绪"直接跳过。
+    if (QFileInfo(optPath).size() > 30 * 1024 * 1024
+        && QFileInfo(pluginPath).size() > 0) {
+        appendLog(QString("[平坦化] 工具链已就绪: %1").arg(optPath));
+        return true;
+    }
+
+    const QString url = flatteningToolchainLatestUrl();
+    appendLog(QString("[平坦化] 下载工具链(LLVM 17 opt + pass 插件):%1").arg(url));
+
+    const QString staging = stagingRoot();
+    Archive::removeDirectoryRecursively(staging);
+    if (!QDir().mkpath(staging)) {
+        appendLog(QString("[平坦化] 无法创建临时目录: %1").arg(staging));
+        return true;    // 非致命:打包时会退化成"不启用平坦化"
+    }
+
+    const QString staged =
+            QDir(staging).filePath(QString::fromLatin1(kFlatteningToolchainAsset));
+    QString error;
+    const bool downloaded =
+            runDownloadWithDialog(QStringLiteral("下载平坦化工具链"),
+                                  QStringLiteral("正在获取控制流平坦化所需的 LLVM "
+                                                 "opt 与 pass 插件。"),
+                                  QStringLiteral("正在下载平坦化工具链:"),
+                                  QUrl(url),
+                                  staged,
+                                  &error);
+
+    if (!downloaded) {
+        Archive::removeDirectoryRecursively(staging);
+        m_error = error;
+        appendLog(QString("[平坦化] 下载失败: %1").arg(error));
+        appendLog(QStringLiteral("[平坦化] 将退化为不启用平坦化(其余功能不受影响)"));
+        return true;
+    }
+
+    const QString unpacked = QDir(staging).filePath(QStringLiteral("unpacked"));
+    if (!QDir().mkpath(unpacked) || !Archive::extract(staged, unpacked, &error)) {
+        Archive::removeDirectoryRecursively(staging);
+        m_error = error;
+        appendLog(QString("[平坦化] 解压失败: %1").arg(error));
+        return true;
+    }
+
+    // 包里期望的结构:
+    //   llvm17/opt
+    //   AhxFlattening.so
+    // 解压后按同样的相对位置搬到 libs/ 下 —— 与 packer_pipeline 查找的
+    // 路径(libs/llvm17/opt、libs/AhxFlattening.so)保持一致。
+    const QString srcOpt = QDir(unpacked).filePath(QStringLiteral("llvm17/opt"));
+    const QString srcPlugin =
+            QDir(unpacked).filePath(QStringLiteral("AhxFlattening.so"));
+
+    if (!QFileInfo::exists(srcOpt) || !QFileInfo::exists(srcPlugin)) {
+        Archive::removeDirectoryRecursively(staging);
+        m_error = QStringLiteral("工具链包结构不对(缺 llvm17/opt 或 AhxFlattening.so)");
+        appendLog(QString("[平坦化] %1").arg(m_error));
+        return true;
+    }
+
+    QDir().mkpath(QFileInfo(optPath).absolutePath());
+    QFile::remove(optPath);
+    QFile::remove(pluginPath);
+    const bool ok = QFile::copy(srcOpt, optPath)
+                    && QFile::copy(srcPlugin, pluginPath);
+    Archive::removeDirectoryRecursively(staging);
+    if (!ok) {
+        QFile::remove(optPath);
+        QFile::remove(pluginPath);
+        m_error = QStringLiteral("无法把平坦化工具链安装到 %1")
+                          .arg(QFileInfo(optPath).absolutePath());
+        appendLog(QString("[平坦化] %1").arg(m_error));
+        return true;
+    }
+
+    // opt 必须可执行(unzip 可能丢掉执行位)
+    QFile::setPermissions(optPath,
+                          QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner
+                          | QFile::ReadGroup | QFile::ExeGroup
+                          | QFile::ReadOther | QFile::ExeOther);
+
+    appendLog(QString("[平坦化] 工具链已就绪: %1(%2)")
+                      .arg(optPath,
+                           DownloadUtil::humanBytes(QFileInfo(optPath).size())));
+    return true;
 }
 
 bool RuntimeBootstrap::refreshJarObfuscator() {

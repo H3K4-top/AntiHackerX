@@ -58,6 +58,112 @@ jobs:
           retention-days: 7
 
   # ===========================================================================
+  # 控制流平坦化工具链:LLVM 17 的 opt + AhxFlattening.so
+  #
+  # 为什么要作为资产分发(而不是随 GUI 包一起发):
+  #   · opt 解压后有 114MB,塞进每个平台的 GUI 包里会让下载量翻好几倍;
+  #   · 只有勾选「VM 保护」的用户才需要它,其余人白下。
+  # 所以做成可选依赖,首次用到时由程序自己去 Release 里取。
+  #
+  # 为什么必须是 LLVM 17:
+  #   zig 0.12 内嵌 LLVM 17,产出的 bitcode 是**带版本号**的格式,
+  #   低版本 LLVM 读不了高版本写的东西(报 Unknown attribute kind)。
+  #   zig 版本一换,这里也得跟着换。
+  # ===========================================================================
+  flattening:
+    name: 平坦化工具链 (LLVM 17)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 下载 LLVM 17 发行包
+        run: |
+          set -eu
+          url="https://github.com/llvm/llvm-project/releases/download/llvmorg-17.0.6/clang+llvm-17.0.6-x86_64-linux-gnu-ubuntu-22.04.tar.xz"
+          curl -fsSL --retry 5 --retry-delay 5 -o llvm17.tar.xz "$url"
+          ls -lh llvm17.tar.xz
+
+      - name: 取出 opt 并 strip
+        run: |
+          set -eu
+          tar xf llvm17.tar.xz
+          mkdir -p stage/llvm17
+          cp clang+llvm-17.0.6-*/bin/opt stage/llvm17/opt
+          # 114MB -> 约 102MB。opt 是静态链接的,strip 后仍可正常执行。
+          strip --strip-all stage/llvm17/opt
+          ls -lh stage/llvm17/opt
+          ./stage/llvm17/opt --version
+
+      - name: 构建平坦化 pass 插件
+        run: |
+          set -eu
+          llvm_root="$(ls -d clang+llvm-17.0.6-*)"
+          # 用系统 g++ 而不是 zig 的 clang:插件要 dlopen 到 opt 进程里,
+          # 必须与 opt 的 LLVM 17 头文件对齐;系统 g++ 能直接编。
+          #
+          # --unresolved-symbols=ignore-all 是 pass 插件的标准做法:
+          # 插件本身**不链接** LLVM,所有 llvm:: 符号在加载时由 opt 提供
+          # (opt 导出了 2.6 万个动态符号)。不这样链接的话,插件会把整套
+          # LLVM 静态编进来,体积暴涨且与 opt 内部的类型定义冲突。
+          g++ -shared -fPIC -O2 -std=c++17 \
+            -I "$llvm_root/include" \
+            libs/FlatteningPass.cpp \
+            -o stage/AhxFlattening.so \
+            -Wl,--unresolved-symbols=ignore-all
+          ls -lh stage/AhxFlattening.so
+
+      - name: 验证插件能被 opt 加载并执行
+        run: |
+          set -eu
+          # 光"能加载"不够 —— 要确认 pass 真的跑起来、产物能过 verify,
+          # 而且状态机确实生成了(否则说明 pass 静默没干活)。
+          cat > probe.c <<'C'
+          int f(int x) { return x * 3 + 1; }
+          int g(int x) { int r = 0; for (int i = 0; i < x; i++) { if (i % 2) r -= i; else r += i; } return r; }
+          C
+          opt="$PWD/stage/llvm17/opt"
+          plugin="$PWD/stage/AhxFlattening.so"
+
+          # 用 zig 0.12 产出 bitcode:它内嵌 LLVM 17,与 opt 的版本严格一致。
+          # 这也是生产环境实际用的组合(zig 0.12 -> opt-17 -> zig 0.12)。
+          curl -fsSL --retry 5 -o zig.tar.xz \
+            "https://ziglang.org/download/0.12.0/zig-linux-x86_64-0.12.0.tar.xz"
+          tar xf zig.tar.xz
+          zig="$PWD/zig-linux-x86_64-0.12.0/zig"
+          chmod +x "$zig"
+
+          "$zig" cc -c probe.c -o probe.bc -emit-llvm -O0 -g0 \
+            -Xclang -disable-O0-optnone
+          "$opt" -passes='function(reg2mem)' probe.bc -o probe.r2m.bc
+          "$opt" -load-pass-plugin="$plugin" -passes='function(ahx-fla)' \
+            probe.r2m.bc -o probe.fla.bc
+          "$opt" -passes=verify -disable-output probe.fla.bc
+
+          count=$("$opt" -S probe.fla.bc -o - | grep -c 'ahx.dispatch' || true)
+          echo "ahx.dispatch 块数: $count"
+          test "$count" -ge 1
+
+      - name: 打包
+        run: |
+          set -eu
+          cd stage
+          # 结构必须与 runtime_bootstrap 期望的一致:
+          #   llvm17/opt
+          #   AhxFlattening.so
+          test -x llvm17/opt
+          test -s AhxFlattening.so
+          zip -r ../ahx-flattening-llvm17.zip llvm17 AhxFlattening.so
+          cd ..
+          ls -lh ahx-flattening-llvm17.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flattening
+          path: ahx-flattening-llvm17.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  # ===========================================================================
   # GUI:Linux x64 / arm64
   #
   # 用 ubuntu-22.04 而不是 latest:它自带 Qt 6.2.4(与开发机完全一致,不会有
@@ -203,7 +309,7 @@ jobs:
   # ===========================================================================
   release:
     name: 发布 Release
-    needs: [jobf, gui-linux, gui-win64]
+    needs: [jobf, flattening, gui-linux, gui-win64]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     steps:

@@ -57,6 +57,19 @@ public:
     /// (区别 refreshJarObfuscator:那个会先删掉重下)
     bool ensureJarObfuscatorReady();
 
+    /// 确保控制流平坦化工具链就绪(LLVM 17 的 opt + AhxFlattening.so)。
+    ///
+    /// <p>非致命:拿不到时打包会退化成“不启用平坦化”,其余功能不受影响。
+    /// 之所以不阻断,是因为平坦化是可选的防护选项 —— 让整个打包流程
+    /// 因为一个可选依赖下不下来而不可用,代价太大。</p>
+    bool ensureFlatteningToolchain();
+
+    /// opt 路径(<root>/libs/llvm17/opt)
+    static QString flatteningToolchainPathForRoot(const QString &root);
+
+    /// 插件路径(<root>/libs/AhxFlattening.so)
+    static QString flatteningPluginPathForRoot(const QString &root);
+
     /// 强制重新安装便携版 Java(供主窗口"重新安装 Java"菜单调用)
     bool installPortableJava();
 
