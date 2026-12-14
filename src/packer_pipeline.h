@@ -124,18 +124,20 @@ public:
         /// 配置文件(anti-decompile.hocon)的落地路径
         QString antiDecompileConfig;
 
-        // ---- 结构混淆(第 9.7 步) ----
+        // ---- 混淆分两阶段 ----
         //
-        // 把「会改变字节码结构」的混淆(垃圾指令、隐藏方法/字段)从第一步
-        // 挪到 NOBF 之后,并且**只作用于没被原生化的类**。
+        // 分界点是 NOBF。绝大多数混淆都在第一阶段(NOBF 之前)做完:
+        //   · 改名        —— 只动常量池,NOBF 无感
+        //   · 字符串 AES  —— 必须在这里:NOBF 会把字符串**明文**搬进它的
+        //                    string_pool,编译后就是 .rodata 里一串可读字节,
+        //                    跑 `strings` 一看就有。先加密就没了。
+        //   · 异或/垃圾   —— 纯算术 / 栈平衡指令,NOBF 能正常翻译
+        //   · 隐藏方法字段 —— 只给 access 加 ACC_SYNTHETIC,一个指令都不改
         //
-        // 为什么不能跟第一步一起做:NOBF 是逐条指令翻译的,它假设输入是
-        // javac 生成的规范形态 —— 垃圾指令破坏栈帧推断、隐藏方法要插反射
-        // 调用,都会让 NOBF 报错或生成低效 C++(见 InsnHandler / FrameHandler)。
-        //
-        // 为什么只对未原生化类做:被原生的类在 NOBF 之后只剩 native stub,
-        // 再混淆没有任何意义;而未原生化类的字节码才是真正暴露的。
-        bool enableStructObf = true;
+        // 第二阶段(NOBF 之后、只对未原生的类)只剩删调试信息 / AI 声明,
+        // 且**所有改名开关强制关闭** —— 第二趟会重算一套类名映射,而
+        // mapping.txt 只有第一趟的,改了名 stepPatchLoader 就找不到 native
+        // stub,NOBF 的加载器也找不到自己的类。
 
         // 防护配置
         VerifyModule::Options verifyOptions;
@@ -414,17 +416,18 @@ private:
     /** 生成 jar-obfuscator 的 YAML 配置。
      *
      *  @param phase 混淆阶段(决定哪些开关允许开):
-     *         - {@code RenameOnly}: 第一阶段,NOBF **之前**。只开四类改名
-     *           (类/包/方法/字段)。其余开关一律强制关掉 —— 因为 NOBF 是
-     *           逐条指令翻译的,它假设输入是 javac 生成的规范形态;花指令
-     *           会破坏栈帧推断,字符串下沉会改变 load 形态。
-     *         - {@code StructOnly}: 第二阶段,NOBF **之后**。只开不改名的
-     *           pass(垃圾/隐藏/字符串/异或/删调试信息)。**所有改名开关
-     *           强制关掉** —— 否则会重算一套新映射,mapping.txt 对不上,
-     *           stepPatchLoader 和 NOBF 的加载器都会崩。
+     *         - {@code PreNobf}: NOBF **之前**。能开一切「不破坏栈帧、
+     *           不引入 invokedynamic」的混淆:改名、字符串 AES、异或、
+     *           垃圾指令、隐藏方法字段。**字符串加密必须在这一步** ——
+     *           NOBF 会把字符串明文搬进它的 string_pool(编译后就是
+     *           .rodata 里可读字节),不在这一步加密就等于白搭。
+     *         - {@code PostNobf}: NOBF **之后**,只对未原生的类跑。
+     *           **所有改名开关强制关掉** —— 否则会重算一套新映射,
+     *           mapping.txt 对不上,stepPatchLoader 和 NOBF 的加载器全崩。
+     *           只剩删调试信息 / AI 声明这类收尾项。
      *         - {@code Full}: 验证模块专用,全开。
      */
-    enum class ObfPhase { RenameOnly, StructOnly, Full };
+    enum class ObfPhase { PreNobf, PostNobf, Full };
 
     QString buildObfuscatorConfig(const Config &config,
                                   const QStringList &classBlackList,

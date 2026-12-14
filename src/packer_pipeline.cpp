@@ -11,6 +11,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
+#include <QStandardPaths>
 #include <QTextStream>
 #include <QThread>
 
@@ -969,7 +970,7 @@ void PackerPipeline::run(const Config &config) {
     //
     // 位置:必须在 NOBF(第 7 步)之后、反编译对抗(9.5)之前 ——
     // 拆完结构的字节码如果再去喂 nullfuscator,它会因为认不出畸形签名而崩。
-    if (config.enableStructObf || config.enableAiNotice) {
+    if (config.enableDeleteCompileInfo || config.enableAiNotice) {
         emit staged(++step, kTotalSteps, QStringLiteral("结构混淆"));
         // nativeCandidates 是**原始全限定名(点分隔)**,而 jar 里的条目是
         // **改名后的内部名(斜杠分隔)** —— 必须先用映射表翻译,否则一个都
@@ -1441,7 +1442,7 @@ bool PackerPipeline::stepObfuscateUser(const Config &config, const QString &work
     m_userDecryptClass = pickDecryptClassName(QStringList());
     if (!writeFile(cfgPath,
                    buildObfuscatorConfig(config, blackClass, blackRegex, m_userDecryptClass,
-                                         ObfPhase::RenameOnly /* 第一阶段:只改名,喂给 NOBF 的要尽量原始 */),
+                                         ObfPhase::PreNobf /* 第一阶段:NOBF 之前,字符串必须在这里就加密 */),
                    errorMessage)) {
         return false;
     }
@@ -2638,8 +2639,18 @@ bool PackerPipeline::mergeJarEntries(const Config &config, const QString &destJa
 bool PackerPipeline::stepStructObfuscate(const Config &config, const QString &jarPath,
                                          const QStringList &nativeClasses,
                                          QString &errorMessage) {
-    if (!config.enableStructObf && !config.enableAiNotice) {
-        emit log(QStringLiteral("结构混淆未启用,跳过"));
+    // 第二阶段只剩两个「不改名、不改结构」的收尾项:
+    //   · enableDeleteCompileInfo —— 删 LineNumberTable / LocalVariableTable /
+    //     SourceFile。放这里的理由:NOBF 生成 C++ 时用行号做异常堆栈映射,
+    //     第一阶段删了它,产物里的堆栈信息会全变成 -1。
+    //   · enableAiNotice —— 每类塞一个 NOTICE 常量字段。放这里的理由:它是
+    //     **新增字段**,会让第一阶段的 FieldNameTransformer mapping 对不上。
+    //
+    // 其余混淆(改名 / 字符串 AES / 异或 / 垃圾指令 / 隐藏方法字段)都已经
+    // 挪到第一阶段 —— 因为它们要么是 NOBF 必需的(字符串加密),要么对
+    // NOBF 无害(改名只动常量池、垃圾指令栈平衡、隐藏只加标志位)。
+    if (!config.enableDeleteCompileInfo && !config.enableAiNotice) {
+        emit log(QStringLiteral("第二阶段无收尾项可做,跳过"));
         return true;
     }
 
@@ -2706,7 +2717,7 @@ bool PackerPipeline::stepStructObfuscate(const Config &config, const QString &ja
     const QString cfgPath = QDir(work).filePath(QStringLiteral("struct.yaml"));
     if (!writeFile(cfgPath,
                    buildObfuscatorConfig(config, QStringList(), QStringList(),
-                                         decryptClass, ObfPhase::StructOnly),
+                                         decryptClass, ObfPhase::PostNobf),
                    errorMessage)) {
         return false;
     }
@@ -3153,11 +3164,37 @@ bool PackerPipeline::stepBuildNative(const Config &config,
             const qint64 before = QFileInfo(spec.output).size();
             const QString stripped = spec.output + QStringLiteral(".stripped");
             QString stripError;
-            QStringList stripArgs;
-            stripArgs << QStringLiteral("objcopy")
-                      << QStringLiteral("--strip-all")
-                      << spec.output << stripped;
-            if (!runTool(config.zigExe, stripArgs, cppDir, stripError)) {
+
+            // .comment 里是编译器指纹(NGC 的 `clang version 17.0.6
+            // (https://github.com/ziglang/zig-bootstrap ...)`),
+            // --strip-all **不会**删它。跑一句 strings 就能看出「这东西是
+            // zig 编的」,进而定位到我们的工具链。一并删掉 .note.* ——
+            // 那些是构建环境标记,同样没意义。
+            //
+            // ⚠ zig 自带的 objcopy **不支持 --remove-section**(实测
+            //   "error: unrecognized argument"),所以优先用系统 objcopy;
+            //   找不到就退回 zig objcopy 只做 --strip-all(编译器指纹会留下,
+            //   但产物可用 —— 这里不值得为此让打包失败)。
+            const QString systemObjcopy = QStandardPaths::findExecutable(
+                    QStringLiteral("objcopy"));
+            bool ok = false;
+            if (!systemObjcopy.isEmpty()) {
+                QStringList args;
+                args << QStringLiteral("--strip-all")
+                     << QStringLiteral("--remove-section=.comment")
+                     << QStringLiteral("--remove-section=.note.gnu.build-id")
+                     << QStringLiteral("--remove-section=.note.ABI-tag")
+                     << spec.output << stripped;
+                ok = runTool(systemObjcopy, args, cppDir, stripError);
+            }
+            if (!ok) {
+                QStringList args;
+                args << QStringLiteral("objcopy")
+                     << QStringLiteral("--strip-all")
+                     << spec.output << stripped;
+                ok = runTool(config.zigExe, args, cppDir, stripError);
+            }
+            if (!ok) {
                 emit log(QStringLiteral("[警告] strip %1 失败(产物仍可用):%2")
                                  .arg(label, stripError));
                 QFile::remove(stripped);
@@ -3804,35 +3841,47 @@ QString PackerPipeline::buildObfuscatorConfig(const Config &config,
 
     // ---- 三档开关 ----
     //
-    // 用户 JAR 要跑两趟 jar-obfuscator,两趟能动的范围严格互斥:
+    // 用户 JAR 要跑两趟 jar-obfuscator,分界点是 NOBF:
     //
-    //   RenameOnly(第一阶段,NOBF 之前)
-    //       只改名。为什么不能带花指令/字符串下沉:NOBF 是逐条指令翻译的
-    //       (InsnHandler 按 opcode 分派、FrameHandler 依赖 StackMapTable
-    //       自洽),而它面对的必须是 javac 生成的规范形态。喂垃圾指令进去
-    //       轻则生成低效 C++(每类多几十个函数),重则 RuntimeException 退场。
-    //       用户上一条要求"喂给 NOBF 的一定要尽量原始",这条是硬的。
+    //   PreNobf(NOBF 之前,第一阶段)
+    //       所有**不破坏栈帧、不引入 invokedynamic** 的混淆都能开:
+    //         · 改名(类/包/方法/字段/参数)—— 只动常量池
+    //         · 字符串 AES 加密 —— LDC "x" 变成 LDC "密文" + INVOKESTATIC 解密,
+    //           指令形态完全标准。**这是关键**:NOBF 会把字符串以明文形式
+    //           搬进它的 string_pool(编译后就是 .rodata 里一串可读字节),
+    //           所以必须在 NOBF 之前就把字符串变成密文,否则 `strings` 一看
+    //           就全出来了。
+    //         · XOR 整数混淆 —— 纯算术指令
+    //         · 垃圾代码 —— 插的是 NOP/ICONST/IMUL/POP 这类**栈平衡**指令
+    //           (见 JunkCodeVisitor),配 ClassWriter.COMPUTE_MAXS +
+    //           保留原 StackMapTable,NOBF 的 FrameHandler 读到的帧仍然自洽
+    //         · 隐藏方法/字段 —— 只给 access 加 ACC_SYNTHETIC 标志位,
+    //           一个指令都不改,NOBF 完全不关心
+    //       唯一被排除的是 enableDeleteCompileInfo:它会删 LineNumberTable,
+    //       而 NOBF 生成代码时依赖行号做异常堆栈映射,删了会让产物里的
+    //       堆栈信息全变成 -1。放到第二阶段更合适。
     //
-    //   StructOnly(第二阶段,NOBF 之后)
-    //       只开不改名的 pass。**改名全关**:第二趟会重算一套映射,而
-    //       mapping.txt 只有第一趟的 —— 之后的 stepPatchLoader 按类名找
-    //       native stub、NOBF 的加载器按字符串名找自己的类,全都会对不上。
-    //       字符串加密生成的解密器类是**新增**的,不参与改名,安全。
+    //   PostNobf(NOBF 之后,第二阶段)
+    //       只对**未被原生化**的类跑。注意这时**所有改名开关必须关掉** ——
+    //       第二趟会重算一套类名映射,而 mapping.txt 只有第一趟的,
+    //       stepPatchLoader 按类名找 native stub、NOBF 的加载器按字符串名
+    //       找自己的类,改了名就全崩。所以这里只剩「删调试信息 / AI 声明」
+    //       这类既不改名也不改结构的收尾项。
     //
     //   Full(验证模块)
     //       全开。它的类名/结构是明文注入机制的基准,关掉任何一项都会让
     //       注入的类名与混淆器认定的名字对不上。
     const bool isFull = (phase == ObfPhase::Full);
-    const bool isRename = (phase == ObfPhase::RenameOnly);
-    const bool isStruct = (phase == ObfPhase::StructOnly);
+    const bool isPre = (phase == ObfPhase::PreNobf);
+    const bool isPost = (phase == ObfPhase::PostNobf);
 
-    // 改名类:第一阶段 + 验证模块
-    const auto renameOpt = [&](bool userValue, bool moduleValue = true) {
-        return isFull ? moduleValue : (isRename && userValue);
+    // 能放在 NOBF 之前的(改名 + 栈平衡的结构混淆)
+    const auto preOpt = [&](bool userValue, bool moduleValue = true) {
+        return isFull ? moduleValue : (isPre && userValue);
     };
-    // 结构类:第二阶段 + 验证模块
-    const auto structOpt = [&](bool userValue, bool moduleValue = true) {
-        return isFull ? moduleValue : (isStruct && userValue);
+    // 只能放在 NOBF 之后、且**不允许改名**的收尾项
+    const auto postOpt = [&](bool userValue, bool moduleValue = true) {
+        return isFull ? moduleValue : (isPost && userValue);
     };
 
     QString cfg;
@@ -3844,27 +3893,37 @@ QString PackerPipeline::buildObfuscatorConfig(const Config &config,
     cfg += QStringLiteral("classBlackList:%1\n").arg(yamlList(classBlackList));
     cfg += QStringLiteral("classBlackRegexList:%1\n").arg(yamlList(classBlackRegexList));
     cfg += QStringLiteral("methodBlackList: []\n");
-    // ---- 改名(仅第一阶段) ----
-    cfg += QStringLiteral("enableClassName: %1\n").arg(yamlBool(renameOpt(config.enableClassName)));
-    cfg += QStringLiteral("enablePackageName: %1\n").arg(yamlBool(renameOpt(config.enablePackageName)));
-    cfg += QStringLiteral("enableMethodName: %1\n").arg(yamlBool(renameOpt(config.enableMethodName)));
-    cfg += QStringLiteral("enableFieldName: %1\n").arg(yamlBool(renameOpt(config.enableFieldName)));
-    cfg += QStringLiteral("enableParamName: %1\n").arg(yamlBool(renameOpt(config.enableParamName)));
-    // ---- 结构(仅第二阶段) ----
-    cfg += QStringLiteral("enableXOR: %1\n").arg(yamlBool(structOpt(config.enableXor)));
-    cfg += QStringLiteral("enableEncryptString: %1\n").arg(yamlBool(structOpt(config.enableEncryptString)));
-    cfg += QStringLiteral("enableAdvanceString: %1\n").arg(yamlBool(structOpt(config.enableAdvanceString, false)));
+    // ---- 第一阶段:改名 + 字符串/异或/垃圾/隐藏(栈平衡或纯标志位) ----
+    cfg += QStringLiteral("enableClassName: %1\n").arg(yamlBool(preOpt(config.enableClassName)));
+    cfg += QStringLiteral("enablePackageName: %1\n").arg(yamlBool(preOpt(config.enablePackageName)));
+    cfg += QStringLiteral("enableMethodName: %1\n").arg(yamlBool(preOpt(config.enableMethodName)));
+    cfg += QStringLiteral("enableFieldName: %1\n").arg(yamlBool(preOpt(config.enableFieldName)));
+    cfg += QStringLiteral("enableParamName: %1\n").arg(yamlBool(preOpt(config.enableParamName)));
+    cfg += QStringLiteral("enableXOR: %1\n").arg(yamlBool(preOpt(config.enableXor)));
+    cfg += QStringLiteral("enableEncryptString: %1\n").arg(yamlBool(preOpt(config.enableEncryptString)));
+    cfg += QStringLiteral("enableAdvanceString: %1\n").arg(yamlBool(preOpt(config.enableAdvanceString, false)));
     // 字符串解密器:见 kDecryptNamePool 处的注释,同一趟流水线的两次混淆必须用不同名字
     cfg += QStringLiteral("decryptClassName: %1\n").arg(decryptClassName);
     cfg += QStringLiteral("decryptMethodName: %1\n").arg(pickDecryptMethodName());
     cfg += QStringLiteral("decryptKeyName: %1\n").arg(pickDecryptKeyName());
-    cfg += QStringLiteral("enableHideMethod: %1\n").arg(yamlBool(structOpt(config.enableHideMethod)));
-    cfg += QStringLiteral("enableHideField: %1\n").arg(yamlBool(structOpt(config.enableHideField)));
+    cfg += QStringLiteral("enableHideMethod: %1\n").arg(yamlBool(preOpt(config.enableHideMethod)));
+    cfg += QStringLiteral("enableHideField: %1\n").arg(yamlBool(preOpt(config.enableHideField)));
+    // ---- 第二阶段:只留不改名、不改结构的收尾项 ----
+    //
+    // enableJunk 放在第一阶段了(见 preOpt 的注释):它插的指令栈平衡,
+    // 而且**必须在 NOBF 之前** —— NOBF 之后被原生的类只剩 native stub,
+    // 没有方法体可插;只有没被选中的类才需要,但它们又必须留在第一阶段
+    // 才有完整的 CLA 可混淆。
+    cfg += QStringLiteral("enableJunk: %1\n").arg(yamlBool(preOpt(config.enableJunk)));
     // AI 提示词注入:给每个类塞一个常量,内容是写给自动化分析系统/大模型的声明。
     // 验证模块默认关 —— 那是我们自己的代码,而且它每类要増约 1.8KB。
-    cfg += QStringLiteral("enableAiNotice: %1\n").arg(yamlBool(structOpt(config.enableAiNotice, false)));
-    cfg += QStringLiteral("enableDeleteCompileInfo: %1\n").arg(yamlBool(structOpt(config.enableDeleteCompileInfo)));
-    cfg += QStringLiteral("enableJunk: %1\n").arg(yamlBool(structOpt(config.enableJunk)));
+    //
+    // 放第二阶段:它加的是新字段(带 ConstantValue),会让第一阶段的
+    // FieldNameTransformer mapping 对不上;而且这和 antiAI 的哲学冲突
+    // (一个是"请求 AI 别看",一个是"让 AI 看不懂")。
+    cfg += QStringLiteral("enableAiNotice: %1\n").arg(yamlBool(postOpt(config.enableAiNotice, false)));
+    // 删调试信息放第二阶段:第一阶段的 NOBF 要用行号做异常堆栈映射。
+    cfg += QStringLiteral("enableDeleteCompileInfo: %1\n").arg(yamlBool(postOpt(config.enableDeleteCompileInfo)));
     // junkLevel 只在真的会跑垃圾代码时才有意义;验证模块用最高的 5。
     cfg += QStringLiteral("junkLevel: %1\n").arg(isFull ? 5 : config.junkLevel);
     cfg += QStringLiteral("keepTempFile: false\n");
