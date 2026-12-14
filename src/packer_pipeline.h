@@ -475,6 +475,18 @@ private:
      *  (模块)的同名类截胡,解出 null,见 stepObfuscateModule 的注释。 */
     QString m_userDecryptClass;
 
+    /** 字符串解密的真实 AES_KEY(16 字符)。由 AntiHackerX 生成并
+     *  通过 {@code stringAesKey} 传给 jar-obfuscator —— 不这么做就是混淆器
+     *  自己随机的,我们拿不到,也就没法算「载荷态」。 */
+    QString m_stringAesKey;
+
+    /** AES_KEY 的「载荷态」。存进 {@code AhxRuntime.STRING_PAYLOAD_KEY},
+     *  运行期由 {@code AhxRuntime.stringKey()} 还原出真实密钥。
+     *
+     *  为什么绕这一道:AhxRuntime 会被 NOBF 整块搬进原生库,所以算法和
+     *  payloadKey 都不在任何 .class 里 —— 而解密器只需要调它一下。 */
+    QList<int> m_stringPayloadKey;
+
     // ===== Fabric 专用(由 stepPrepareFabricMod 填,后面的步骤消费) =====
 
     /** 必须保持明文的类(内部名):mixin 类。

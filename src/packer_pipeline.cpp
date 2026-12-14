@@ -394,6 +394,38 @@ QString pickDecryptKeyName() {
     return QString::fromLatin1(pool[QRandomGenerator::global()->bounded(3)]);
 }
 
+/** 由真实 AES 密钥反推 {@code AhxRuntime.STRING_PAYLOAD_KEY}。
+ *
+ *  与 {@code AhxRuntime.stringKey()} 严格互为逆运算:
+ *  <pre>
+ *    Java 侧(运行期):
+ *      state    = ((i+1) * 0x9E3779B97F4A7C15) >>> 40
+ *      v        = payloadKey[i] ^ state
+ *      aesKey[i] = 0x21 + ((v & 0x7FFFFFFF) % 94)
+ *
+ *    这里(打包期)反过来解 payloadKey[i]:
+ *      want = aesKey[i] - 0x21                       // 0..93
+ *      payloadKey[i] = want ^ state
+ *  </pre>
+ *
+ *  注意 {@code payloadKey[i] ^ state} 一定是非负的(两者都不超过 2^40 的
+ *  低 24 位,异或后 & 0x7FFFFFFF 等于原值),所以反推不需要额外处理符号。
+ *
+ *  ⚠ 改这里必须同步改 {@code AhxRuntime.stringKey()} —— 两边不一致的
+ *  后果是产物能启动但所有字符串都是乱码,极难排查。
+ */
+QList<int> deriveStringPayloadKey(const QString &aesKey) {
+    QList<int> out;
+    const QByteArray bytes = aesKey.toUtf8();
+    const int n = qMin(16, bytes.size());
+    for (int i = 0; i < n; ++i) {
+        const quint64 state = ((static_cast<quint64>(i) + 1) * 0x9E3779B97F4A7C15ULL) >> 40;
+        const int want = (static_cast<quint8>(bytes.at(i)) - 0x21) % 94;
+        out << (want ^ static_cast<int>(state));
+    }
+    return out;
+}
+
 /** 公钥指纹(SHA-256 前 8 字节,X.509 DER 的 hex 字符串作为输入)。
  *
  *  与 {@code AhxSign keygen} 打印的那个算法一致 —— 出错时两边能对得上号,
@@ -1440,6 +1472,28 @@ bool PackerPipeline::stepObfuscateUser(const Config &config, const QString &work
     const QString cfgPath = QDir(workDir).filePath(QStringLiteral("user-obf.yaml"));
     // 占住一个解密器类名,留给下面 stepObfuscateModule 避开
     m_userDecryptClass = pickDecryptClassName(QStringList());
+
+    // ---- 字符串解密密钥 ----
+    //
+    // 生成真实 AES_KEY(16 字符),由**我们**通过 stringAesKey 传给混淆器 ——
+    // 混淆器自己随机的话我们拿不到,就没法把「载荷态」算出来塞进验证模块。
+    m_stringAesKey.clear();
+    m_stringPayloadKey.clear();
+    if (config.enableEncryptString) {
+        static const char kKeyAlphabet[] =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        constexpr int kAlphabetSize = sizeof(kKeyAlphabet) - 1;
+        for (int i = 0; i < 16; ++i) {
+            m_stringAesKey += QLatin1Char(
+                    kKeyAlphabet[QRandomGenerator::global()->bounded(kAlphabetSize)]);
+        }
+        // 反推「载荷态」:验证模块拿到它之后用 AhxRuntime.stringKey() 还原出
+        // 真实密钥。Java 侧(解密器)只会调 stringKey(),看不到算法也看不到密钥。
+        m_stringPayloadKey = deriveStringPayloadKey(m_stringAesKey);
+        emit log(QStringLiteral("字符串解密密钥已生成,载荷态 %1 项将随验证模块进原生库")
+                         .arg(m_stringPayloadKey.size()));
+    }
+
     if (!writeFile(cfgPath,
                    buildObfuscatorConfig(config, blackClass, blackRegex, m_userDecryptClass,
                                          ObfPhase::PreNobf /* 第一阶段:NOBF 之前,字符串必须在这里就加密 */),
@@ -1578,6 +1632,9 @@ bool PackerPipeline::stepPrepareModule(const Config &config,
                                        QString &errorMessage) {
     VerifyModule::Options options = config.verifyOptions;
     options.tamperPubKeyHex = tamperPubKeyHex;
+    // 字符串解密密钥的载荷态:存进 AhxRuntime.STRING_PAYLOAD_KEY。
+    // 空表示不做下沉(老行为,密钥以 ldc 形式留在解密器里)。
+    options.stringPayloadKey = m_stringPayloadKey;
     const VerifyModule::Result result =
             VerifyModule::prepare(config.inputJar, targetClass, options, payloadPackages);
     if (!result.ok) {
@@ -3906,6 +3963,28 @@ QString PackerPipeline::buildObfuscatorConfig(const Config &config,
     cfg += QStringLiteral("decryptClassName: %1\n").arg(decryptClassName);
     cfg += QStringLiteral("decryptMethodName: %1\n").arg(pickDecryptMethodName());
     cfg += QStringLiteral("decryptKeyName: %1\n").arg(pickDecryptKeyName());
+
+    // ---- 字符串密钥的「载荷态」下沉(仅第一阶段) ----
+    //
+    // 不让密钥以 `ldc "16字符"` 的形式躺在解密器的常量池里(javap 一眼看到、
+    // 同 JVM 反射也能读)。改为:
+    //
+    //   解密器.decrypt():  if (key == null) key = AhxRuntime.stringKey();
+    //   AhxRuntime.stringKey(): 由 payloadKey 还原 —— 而 AhxRuntime 会被
+    //                           NOBF 整块搬进原生库,所以算法和 payloadKey
+    //                           都不在任何 .class 里。
+    //
+    // 三件事必须**同时**成立才有意义,所以绑在一个条件里:
+    //   · keyProvider(解密器去哪拿密钥)
+    //   · stringAesKey(混淆器用哪个密钥加密 —— 必须是我们生成的那个)
+    //   · payloadKey(验证模块里存什么)
+    if (isPre && config.enableEncryptString && !m_stringAesKey.isEmpty()) {
+        cfg += QStringLiteral("keyProvider: %1#%2\n")
+                       .arg(QStringLiteral("top.h3k4.AhxRuntime"),
+                            QStringLiteral("stringKey"));
+        cfg += QStringLiteral("stringAesKey: %1\n").arg(m_stringAesKey);
+    }
+
     cfg += QStringLiteral("enableHideMethod: %1\n").arg(yamlBool(preOpt(config.enableHideMethod)));
     cfg += QStringLiteral("enableHideField: %1\n").arg(yamlBool(preOpt(config.enableHideField)));
     // ---- 第二阶段:只留不改名、不改结构的收尾项 ----

@@ -222,6 +222,46 @@ VerifyModule::Result VerifyModule::prepare(const QString &inputJarPath,
         result.extractedSources << target;
     }
 
+    // 2.5) 填充字符串解密器密钥的「载荷态」
+    //
+    // AhxRuntime.java 是原样释放的资源(不是模板),这里对它的占位符做一次
+    // 文本替换。之所以走替换而不是模板:该文件同时被 IDE 当普通源码用,
+    // 加 {{}} 占位符会让 IDE 报语法错。占位符本身是合法 Java 表达式
+    // (空数组),所以没传值时也能编译。
+    if (!options.stringPayloadKey.isEmpty()) {
+        const QString runtimePath =
+                QDir(result.workDir).filePath(QStringLiteral("java/top/h3k4/AhxRuntime.java"));
+        QFile runtimeFile(runtimePath);
+        if (!runtimeFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            result.errorMessage = QStringLiteral("无法读取 %1:%2")
+                                          .arg(runtimePath, runtimeFile.errorString());
+            return result;
+        }
+        QString runtimeSrc = QString::fromUtf8(runtimeFile.readAll());
+        runtimeFile.close();
+
+        QStringList parts;
+        for (int v : options.stringPayloadKey) {
+            parts << QString::number(v);
+        }
+        const QString literal = QStringLiteral("{ %1 }").arg(parts.join(QStringLiteral(", ")));
+        const QString placeholder = QStringLiteral("{{STRING_PAYLOAD_KEY}}");
+        if (!runtimeSrc.contains(placeholder)) {
+            result.errorMessage = QStringLiteral(
+                    "AhxRuntime.java 里找不到 %1 —— 内嵌资源是不是旧版本?").arg(placeholder);
+            return result;
+        }
+        runtimeSrc.replace(placeholder, literal);
+        QFile out(runtimePath);
+        if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            result.errorMessage = QStringLiteral("无法写入 %1:%2")
+                                          .arg(runtimePath, out.errorString());
+            return result;
+        }
+        out.write(runtimeSrc.toUtf8());
+        out.close();
+    }
+
     // 3) 生成本次产物专用的随机密钥与定义器名,再生成入口源码
     result.keyHex = generateKeyHex();
     result.linkName = generateLinkName();

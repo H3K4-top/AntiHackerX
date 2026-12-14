@@ -40,6 +40,9 @@ $SRC_ROOT/me/n1ar4/jar/obfuscator/transform/JunkCodeTransformer.java
 $SRC_ROOT/me/n1ar4/jar/obfuscator/transform/AiNoticeTransformer.java
 $SRC_ROOT/me/n1ar4/jar/obfuscator/transform/StringClassRefTransformer.java
 $SRC_ROOT/me/n1ar4/jar/obfuscator/core/Runner.java
+$SRC_ROOT/me/n1ar4/jar/obfuscator/config/BaseConfig.java
+$SRC_ROOT/me/n1ar4/jar/obfuscator/config/Manager.java
+$SRC_ROOT/me/n1ar4/jar/obfuscator/templates/StringDecryptDump.java
 "
 
 if [ $# -gt 0 ]; then

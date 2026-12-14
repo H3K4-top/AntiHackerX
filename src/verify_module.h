@@ -1,6 +1,7 @@
 #ifndef VERIFY_MODULE_H
 #define VERIFY_MODULE_H
 
+#include <QList>
 #include <QString>
 #include <QStringList>
 
@@ -65,6 +66,21 @@ public:
         qint64 timeLimitEpochMs = 0;
 
         Kind kind = Kind::Plain;          // 目标程序形态
+
+        /**
+         * 字符串解密器 AES 密钥的「载荷态」(payloadKey)。
+         *
+         * <p>打包期随机生成真实 AES_KEY 并加密所有字符串,再把 AES_KEY 经一次
+         * 变换得到 payloadKey 写进 {@code AhxRuntime.STRING_PAYLOAD_KEY}。
+         * 运行期由 {@code AhxRuntime.stringKey()} 还原出 AES_KEY。</p>
+         *
+         * <p>为什么绕这一道:直接写 AES_KEY 的话,javap 一读解密器就看到;
+         * 而 payloadKey + 还原逻辑都在验证模块里 —— 那部分会被
+         * native-obfuscator 整块搬进原生库,Java 字节码里什么都没有。</p>
+         *
+         * <p>空列表 = 不做这件事(老行为,密钥以 ldc 形式留在解密器里)。</p>
+         */
+        QList<int> stringPayloadKey;
 
         /** 是否有任何一项被勾选 */
         bool anyEnabled() const {

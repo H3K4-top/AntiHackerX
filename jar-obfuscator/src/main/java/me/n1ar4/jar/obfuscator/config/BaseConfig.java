@@ -36,6 +36,19 @@ public class BaseConfig {
     private String decryptClassName;
     private String decryptMethodName;
     private String decryptKeyName;
+    /**
+     * 密钥提供者的全限定名 + 方法名,形如 {@code top.h3k4.AhxRuntime#stringKey}。
+     *
+     * <p>非空时解密器的 {@code decrypt()} 不再用 {@code <clinit>} 里 {@code ldc}
+     * 烧的密钥,而是懒调这个方法拿真实密钥:</p>
+     * <pre>
+     *   if (keyName == null) keyName = AhxRuntime.stringKey();
+     * </pre>
+     *
+     * <p>该方法属于验证模块,会被 native-obfuscator 整块搬进原生库 —— 所以
+     * Java 侧既看不到还原逻辑,也看不到真实 AES 密钥。</p>
+     */
+    private String keyProvider;
     private boolean enableHideMethod;
     private boolean enableHideField;
     private boolean enableDeleteCompileInfo;
@@ -208,6 +221,14 @@ public class BaseConfig {
 
     public void setDecryptKeyName(String decryptKeyName) {
         this.decryptKeyName = decryptKeyName;
+    }
+
+    public String getKeyProvider() {
+        return keyProvider;
+    }
+
+    public void setKeyProvider(String keyProvider) {
+        this.keyProvider = keyProvider;
     }
 
     public boolean isEnableHideMethod() {

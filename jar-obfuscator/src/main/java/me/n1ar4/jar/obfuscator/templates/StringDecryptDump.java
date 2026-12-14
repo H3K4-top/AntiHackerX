@@ -21,6 +21,15 @@ public class StringDecryptDump implements Opcodes {
     public static String methodName = null;
     private static String keyName = null;
 
+    /**
+     * 密钥提供者(类内部名 + 方法名)。非空时 {@code decrypt()} 开头插入懒加载:
+     * 密钥为 null 就调它拿真实密钥。
+     *
+     * <p>目标方法属于验证模块,会被 NOBF 搬进原生库 —— Java 侧看不到还原逻辑。</p>
+     */
+    public static String keyProviderClass = null;
+    public static String keyProviderMethod = null;
+
     public static void changeKEY() {
         AES_KEY = StringDecrypt.KEY;
     }
@@ -85,6 +94,24 @@ public class StringDecryptDump implements Opcodes {
             Label label10 = new Label();
             methodVisitor.visitTryCatchBlock(label9, label10, label8, "java/lang/Exception");
             methodVisitor.visitLabel(label6);
+
+            // ---- 密钥懒加载(仅启用 keyProvider 时) ----
+            //
+            // if (keyName == null) keyName = <keyProviderClass>.<keyProviderMethod>();
+            //
+            // 不在 <clinit> 里做:解密器可能在任何时机被初始化,而
+            // keyProvider 所在的验证模块可能还没准备好(它需要自己的原生库).
+            // 懒到第一次 decrypt() 就安全了 —— 那时载荷已安装、入口已跑。
+            if (keyProviderClass != null && !keyProviderClass.isEmpty()
+                    && keyProviderMethod != null && !keyProviderMethod.isEmpty()) {
+                Label hasKey = new Label();
+                methodVisitor.visitFieldInsn(GETSTATIC, className, keyName, "Ljava/lang/String;");
+                methodVisitor.visitJumpInsn(IFNONNULL, hasKey);
+                methodVisitor.visitMethodInsn(INVOKESTATIC,
+                        keyProviderClass, keyProviderMethod, "()Ljava/lang/String;", false);
+                methodVisitor.visitFieldInsn(PUTSTATIC, className, keyName, "Ljava/lang/String;");
+                methodVisitor.visitLabel(hasKey);
+            }
 
             methodVisitor.visitTypeInsn(NEW, "javax/crypto/spec/SecretKeySpec");
             methodVisitor.visitInsn(DUP);

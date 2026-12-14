@@ -90,6 +90,62 @@ public final class AhxRuntime {
     private AhxRuntime() {
     }
 
+    // =====================================================================
+    // 字符串解密器的 AES 密钥派生
+    // =====================================================================
+    //
+    // 背景:jar-obfuscator 生成的解密器类,默认把 16 字符 AES 密钥以
+    // `ldc "明文"` 的形式烧在 <clinit> 里 —— javap -c 一眼看到,同 JVM 的
+    // 任何代码也能反射读出来。
+    //
+    // 本类提供「拿回真实密钥」的入口,而且**这个方法本身会被 NOBF 搬进原生库**
+    // (验证模块整块都会转成 C++),所以:
+    //   · 还原逻辑的指令不存在于任何 .class 里(javap 看不到);
+    //   · payloadKey 也只在 native 侧的字符串池 / 常量里。
+    //
+    // 打包期做的事:
+    //   1. 随机生成 AES_KEY(16 字符)
+    //   2. 用它加密用户 JAR 的所有字符串 → 解密器类的 <clinit> 里
+    //      不再写 AES_KEY,而是调 AhxRuntime.stringKey()
+    //   3. 把 AES_KEY 经一次**不可逆**变换得到 payloadKey,写成
+    //      STRING_PAYLOAD_KEY 常量(本类的一个 static final int[])
+    //   4. 本类随验证模块进 NOBF → 上面的常量与还原逻辑一起变成 C++
+
+    /** payloadKey 的分片(打包期填入,每次产物不同)。 */
+    private static final int[] STRING_PAYLOAD_KEY = {{STRING_PAYLOAD_KEY}};
+
+    /**
+     * 把 payloadKey 还原成字符串解密器要用的 16 字符 AES 密钥。
+     *
+     * <p><b>Java 侧只会调本方法,不会看到任何还原步骤</b> —— 因为本方法会被
+     * native-obfuscator 转成 C++,调用点看到的只是一条
+     * {@code env->CallStaticObjectMethod(...)}。</p>
+     *
+     * <p>算法刻意包含多轮混合,让「拿到 payloadKey 直接当密钥用」不成立。
+     * 真正的防护来自「payloadKey 与算法指令都在 native 里」,不是算法本身。</p>
+     *
+     * <p>⚠ 必须**完全确定**:字符串密文是打包期用固定密钥加的,这里算出
+     * 别的值就永远解不开。所以不能用 nanoTime / 随机数 / identityHashCode。</p>
+     *
+     * <p>打包期按同一套公式**反推**出 {@link #STRING_PAYLOAD_KEY}
+     * (见 {@code PackerPipeline::deriveStringPayloadKey})。改这里的算法
+     * 必须同步改那边,否则产物一启动就是乱码。</p>
+     *
+     * @return 16 字符的 AES-128 密钥
+     */
+    public static String stringKey() {
+        final char[] out = new char[16];
+        for (int i = 0; i < 16; ++i) {
+            // state 只依赖下标 i —— 打包期能独立算出同样的序列。
+            long state = ((i + 1L) * 0x9E3779B97F4A7C15L) >>> 40;
+            int v = STRING_PAYLOAD_KEY[i] ^ (int) state;
+            // 收进可打印 ASCII(0x21..0x7E),结果能直接当 AES 密钥用
+            v = 0x21 + (((v & 0x7FFFFFFF) % (0x7E - 0x21 + 1)));
+            out[i] = (char) v;
+        }
+        return new String(out);
+    }
+
     /**
      * 初始化(幂等)。
      *

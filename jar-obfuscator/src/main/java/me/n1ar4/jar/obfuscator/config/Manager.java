@@ -81,6 +81,23 @@ public class Manager {
                 config.getDecryptClassName(),
                 config.getDecryptMethodName(),
                 config.getDecryptKeyName());
+        // 密钥下沉:keyProvider 形如 "top.h3k4.AhxRuntime#stringKey"。
+        // 非空时 decrypt() 改为懒调它,而不是用 <clinit> 里 ldc 烧的密钥。
+        String provider = config.getKeyProvider();
+        if (provider == null || provider.trim().isEmpty()) {
+            StringDecryptDump.keyProviderClass = null;
+            StringDecryptDump.keyProviderMethod = null;
+        } else {
+            int hash = provider.indexOf('#');
+            if (hash <= 0 || hash == provider.length() - 1) {
+                logger.error("keyProvider 格式应为 类全名#方法名,当前: {}", provider);
+                return false;
+            }
+            String cls = provider.substring(0, hash).trim().replace('.', '/');
+            String mtd = provider.substring(hash + 1).trim();
+            StringDecryptDump.keyProviderClass = cls;
+            StringDecryptDump.keyProviderMethod = mtd;
+        }
 
         return true;
     }
