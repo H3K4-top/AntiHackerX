@@ -58,6 +58,61 @@ jobs:
           retention-days: 7
 
   # ===========================================================================
+  # NULLFUSC:反编译器对抗用的 nullfuscator
+  #
+  # 这是第三方工具(kotl1n/nullfuscator,MIT),不随本仓库发版。做法是
+  # **从上游下载、校验 SHA-256、再作为本仓库的 Release 资产一起上传** ——
+  # 这样运行时下载器(见 runtime_bootstrap.cpp 的 kNullfuscatorAsset)只需要
+  # 访问 github.com/H3K4-top/AntiHackerX 一个地方,不用把上游地址硬编码进
+  # 每一份产物里。
+  #
+  # 产物**不能改名**:流水线按固定文件名找它
+  # (packer_pipeline.cpp 找的是 libs/nullfuscator-0.2.6.jar)。
+  # ===========================================================================
+  nullfusc:
+    name: NULLFUSC (nullfuscator)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 下载并校验
+        run: |
+          set -eu
+          # 版本与 SHA-256 都钉死:上游换过一个包的字节(重新打包过一次),
+          # 只按版本号下载会拿到和本地验证时不一样的文件。
+          url="https://github.com/kotl1n/nullfuscator/releases/download/v0.2.6/nullfuscator-0.2.6.jar"
+          want="56a549a6d884658148868712fb8596edfad16ed2ca6afab65cfc6c5e5a83dad1"
+
+          mkdir -p stage
+          # 上游资产偶尔卡住,给足重试
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+               -o "stage/nullfuscator-0.2.6.jar" "$url"
+
+          got="$(sha256sum stage/nullfuscator-0.2.6.jar | cut -d' ' -f1)"
+          echo "期望: $want"
+          echo "实际: $got"
+          if [ "$want" != "$got" ]; then
+            echo "::error::nullfuscator 校验和不匹配 —— 上游可能重新发布了资产"
+            exit 1
+          fi
+
+          # 能跑起来才算数。--help 的退出码不一定是 0,所以不查退出码,
+          # 只确认它是个能启动的 jar(打出任何输出就说明 JVM 认得它)。
+          out="$(java -jar stage/nullfuscator-0.2.6.jar --help 2>&1 || true)"
+          echo "$out" | head -5
+          if [ -z "$out" ]; then
+            echo "::error::nullfuscator 无法启动(输出为空)"
+            exit 1
+          fi
+
+          ls -lh stage/nullfuscator-0.2.6.jar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nullfuscator
+          path: stage/nullfuscator-0.2.6.jar
+          if-no-files-found: error
+          retention-days: 7
+
+  # ===========================================================================
   # 控制流平坦化工具链:LLVM 17 的 opt + AhxFlattening.so
   #
   # 为什么要作为资产分发(而不是随 GUI 包一起发):
@@ -254,10 +309,13 @@ jobs:
           运行:
             ./AntiHackerX
 
-          首次启动会带进度条自动拉齐便携 JDK(可选)、native-obfuscator 与 zig
-          工具链,需要能访问 github.com。
+          首次启动会带进度条自动拉齐便携 JDK(可选)、native-obfuscator、
+          jar-obfuscator、nullfuscator、控制流平坦化工具链(LLVM 17)与 zig
+          工具链,需要能访问 github.com。全部可选:任一缺失只影响对应功能,
+          不会让主程序无法启动。
 
           这是图形界面程序,需要桌面环境;纯 SSH 的服务器请在有桌面的机器上运行。
+          无桌面的服务器请改用 --cli 模式(见 README)。
           TXT
           tar -czf "${stage}.tar.gz" "$stage"
           ls -l "${stage}.tar.gz"
@@ -341,7 +399,7 @@ jobs:
   # ===========================================================================
   release:
     name: 发布 Release
-    needs: [jobf, flattening, gui-linux, gui-win64]
+    needs: [jobf, flattening, nullfusc, gui-linux, gui-win64]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-22.04
     steps:

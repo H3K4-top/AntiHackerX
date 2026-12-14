@@ -73,12 +73,30 @@ const char *kJarObfuscatorReleaseRoot =
 /// 换 zig 版本就得同步换这个包。
 const char *kFlatteningToolchainAsset = "ahx-flattening-llvm17.zip";
 
+/// 反编译器对抗(nullfuscator)的资产名。
+///
+/// ⚠️ 必须与 packer_pipeline.cpp 查找的路径**逐字一致**
+/// (那边找的是 `libs/nullfuscator-0.2.6.jar`)。上游版本变了就两边一起改,
+/// 否则症状是"依赖下好了,但打包说找不到"。
+///
+/// 这个 jar 不随 AntiHackerX 仓库发版(是第三方 kotl1n/nullfuscator),
+/// 所以由 CI 从上游下载后**作为本仓库 Release 资产一起上传** —— 这样
+/// 用户机器上只需要访问 github.com/H3K4-top/AntiHackerX 一个地方。
+const char *kNullfuscatorAsset = "nullfuscator-0.2.6.jar";
+
 /// 平坦化工具链的下载地址:与 jar-obfuscator 一样取"最新发行版"里的资产,
 /// 发新版本后这里不用改。
 QString flatteningToolchainLatestUrl() {
     return QString("%1/latest/download/%2")
         .arg(QString::fromLatin1(kJarObfuscatorReleaseRoot),
              QString::fromLatin1(kFlatteningToolchainAsset));
+}
+
+/// nullfuscator 的下载地址(同一条规则)。
+QString nullfuscatorLatestUrl() {
+    return QString("%1/latest/download/%2")
+        .arg(QString::fromLatin1(kJarObfuscatorReleaseRoot),
+             QString::fromLatin1(kNullfuscatorAsset));
 }
 
 /// ⚠️ GitHub 的下载路径有**两种形状,`latest` 的位置不一样**,极容易写错:
@@ -380,6 +398,11 @@ QString RuntimeBootstrap::flatteningToolchainPathForRoot(const QString &root) {
     return QDir(root).filePath(QStringLiteral("libs/llvm17/opt"));
 }
 
+QString RuntimeBootstrap::nullfuscatorPathForRoot(const QString &root) {
+    return QDir(root).filePath(QStringLiteral("libs/")
+                               + QString::fromLatin1(kNullfuscatorAsset));
+}
+
 QString RuntimeBootstrap::flatteningPluginPathForRoot(const QString &root) {
     return QDir(root).filePath(QStringLiteral("libs/AhxFlattening.so"));
 }
@@ -671,6 +694,10 @@ bool RuntimeBootstrap::ensureReady() {
     // 控制流平坦化工具链:同样是可选的。拿不到就在打包时跳过平坦化,
     // 其余步骤(混淆/原生化/加密)照常跑。
     ensureFlatteningToolchain();
+
+    // nullfuscator(反编译器对抗):同样可选。拿不到就在第 9.5 步跳过,
+    // 产物照样能用 —— 只是少了「JADX 打开就报错」那层保护。
+    ensureNullfuscator();
 
     if (!ensureCppToolchain()) {
         return false;
@@ -1502,6 +1529,67 @@ bool RuntimeBootstrap::ensureJarObfuscator() {
     }
 
     appendLog(QString("[依赖] jar-obfuscator 已就绪: %1(%2)")
+                  .arg(target, DownloadUtil::humanBytes(QFileInfo(target).size())));
+    return true;
+}
+
+bool RuntimeBootstrap::ensureNullfuscator() {
+    const QString target = nullfuscatorPathForRoot(m_root);
+    // 判据是"大小 > 0"就够:这个 jar 只有 912KB,而且不像 opt 那样有
+    // "半截文件也能跑"的问题(下载中断会留下 0 字节或明显偏小的文件,
+    // 那种情况由打包时的 nullfuscator 自己报错)。
+    if (QFileInfo(target).size() > 0) {
+        appendLog(QString("[依赖] nullfuscator 已就绪: %1").arg(target));
+        return true;
+    }
+
+    const QString url = nullfuscatorLatestUrl();
+    appendLog(QString("[依赖] 下载 nullfuscator(反编译器对抗):%1").arg(url));
+
+    const QString staging = stagingRoot();
+    Archive::removeDirectoryRecursively(staging);
+    if (!QDir().mkpath(staging)) {
+        appendLog(QString("[依赖] 无法创建临时目录: %1").arg(staging));
+        return true;
+    }
+
+    const QString staged =
+            QDir(staging).filePath(QString::fromLatin1(kNullfuscatorAsset));
+    QString error;
+    const bool downloaded =
+            runDownloadWithDialog(QStringLiteral("下载运行依赖"),
+                                  QStringLiteral("正在获取 nullfuscator"
+                                                 "(反编译器对抗所需的混淆器)。"),
+                                  QStringLiteral("正在下载依赖:"),
+                                  QUrl(url),
+                                  staged,
+                                  &error);
+
+    if (!downloaded || !looksLikeZipArchive(staged)) {
+        Archive::removeDirectoryRecursively(staging);
+        m_error = downloaded ? QStringLiteral("下载到的文件不是有效的 nullfuscator 包")
+                             : error;
+        appendLog(QString("[依赖] nullfuscator 获取失败: %1").arg(m_error));
+        appendLog(QStringLiteral("[依赖] 反编译器对抗暂不可用(其余功能不受影响),"
+                                 "可用菜单「重新下载依赖」重试"));
+        // 与 jar-obfuscator 一致:不弹窗、不阻止启动。
+        // 缺这个 jar 只会让第 9.5 步跳过,产物照样能用。
+        return true;
+    }
+
+    QDir().mkpath(QFileInfo(target).absolutePath());
+    QFile::remove(target);
+    const bool installed = QFile::copy(staged, target)
+            && QFileInfo(target).size() == QFileInfo(staged).size();
+    Archive::removeDirectoryRecursively(staging);
+    if (!installed) {
+        QFile::remove(target);
+        m_error = QString("无法把依赖安装到 %1").arg(target);
+        appendLog(QString("[依赖] %1").arg(m_error));
+        return true;
+    }
+
+    appendLog(QString("[依赖] nullfuscator 已就绪: %1(%2)")
                   .arg(target, DownloadUtil::humanBytes(QFileInfo(target).size())));
     return true;
 }

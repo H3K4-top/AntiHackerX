@@ -64,6 +64,12 @@ public:
     /// 因为一个可选依赖下不下来而不可用,代价太大。</p>
     bool ensureFlatteningToolchain();
 
+    /// 确保 nullfuscator 就绪(反编译器对抗用)。
+    ///
+    /// <p>非致命:拿不到时第 9.5 步自动跳过,产物照样能用 —— 与平坦化
+    /// 工具链同样的理由,不因一个可选依赖阻断整个打包。</p>
+    bool ensureNullfuscator();
+
     /// opt 路径(<root>/libs/llvm17/opt)
     static QString flatteningToolchainPathForRoot(const QString &root);
 
@@ -95,6 +101,9 @@ public:
     /// jar-obfuscator 相对于安装根目录的固定位置
     /// (文件名必须与打包器查找的一致,见 .cpp 里的说明)
     static QString jarObfuscatorPathForRoot(const QString &root);
+    /// nullfuscator 相对于安装根目录的固定位置
+    /// (文件名必须与打包器查找的 `libs/nullfuscator-0.2.6.jar` 一致)
+    static QString nullfuscatorPathForRoot(const QString &root);
     /// 便携版 Java 主程序路径
     static QString bundledJavaExecutable(const QString &root);
     /// 便携版 C++ 工具链(zig)的根目录
